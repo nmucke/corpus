@@ -1653,6 +1653,146 @@ details[open] .disclosure-chevron { transform: rotate(90deg); }
 .weekday[aria-pressed="true"] { border-color: var(--forest); background: var(--forest); color: var(--on-forest-1); }
 .weekday:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
+/* ===== Knowledge ===== */
+/* The Library's filter toolbar and source cards, the chips both views share,
+   and the Queue's rows. Everything structural is borrowed: `.card-grid` for
+   the deck, `.today-row` for a queue row, `.weekday` for the topic toggles in
+   the editor. What is added here is the vocabulary those views need and the
+   shared shell does not have — a topic chip with a count, a tag chip, a star
+   rating and a clamped summary excerpt. */
+
+/* A select in the Queue's header should read as a control, not stretch to the
+   header's width the way a form field does. */
+.knowledge-view .view-actions .field { min-width: 165px; }
+
+/* Toolbar: three wrapping rows, so it collapses from one line per row at
+   1400px to a stack at 390px without a breakpoint. */
+.knowledge-toolbar { display: grid; gap: 12px; }
+.knowledge-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.knowledge-search-row > .search-field { flex: 1 1 260px; min-width: 0; }
+.knowledge-selects { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: var(--gap); }
+
+/* Topic chips: a toggle with the count it would leave on screen. The count is
+   the quiet half of the chip, so it recedes until the chip is pressed. */
+.knowledge-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.topic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-200);
+  font-weight: 600;
+  cursor: pointer;
+}
+.topic-chip-count { color: var(--text-3); font-size: var(--fs-100); font-weight: 700; font-variant-numeric: tabular-nums; }
+.topic-chip[aria-pressed="true"] { border-color: var(--forest); background: var(--forest); color: var(--on-forest-1); }
+.topic-chip[aria-pressed="true"] .topic-chip-count { color: var(--on-forest-2); }
+/* A topic nothing is filed under stays reachable, just clearly empty. */
+.topic-chip.is-empty { color: var(--text-3); }
+.topic-chip:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+
+/* The tag filter is set from a card, so the toolbar shows where it went and
+   how to undo it. The whole chip is the remove button. */
+.knowledge-tag-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-h);
+  padding: 0 13px;
+  border: 1px solid var(--forest);
+  border-radius: var(--r-sm);
+  background: var(--forest);
+  color: var(--on-forest-1);
+  font: inherit;
+  font-size: var(--fs-200);
+  font-weight: 600;
+  cursor: pointer;
+}
+.knowledge-tag-filter:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+
+/* Cards: one gap instead of the per-element margins the shared card rules give. */
+.knowledge-card { gap: 9px; }
+.knowledge-card .card-meta { margin: 0; }
+.knowledge-card .card-actions { padding-top: 6px; }
+.knowledge-kicker { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* The glyph carries the kind, so it sits above the caps scale of the kicker. */
+.knowledge-glyph { color: var(--text-2); font-size: var(--fs-300); line-height: 1; }
+.knowledge-kicker > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Three lines of summary: enough to judge a source, never enough to make one
+   card twice the height of its neighbour. */
+.knowledge-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-300);
+}
+
+.knowledge-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* Stars are a reading, not a label, so they sit on the text scale rather than
+   inside a pill. The accessible name carries the number. */
+.knowledge-rating { color: var(--lime-dark); font-size: var(--fs-300); letter-spacing: 0.08em; }
+
+.knowledge-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.tag-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--border-1);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-100);
+  font-weight: 600;
+  line-height: 1.5;
+}
+button.tag-chip { cursor: pointer; }
+button.tag-chip:hover { border-color: var(--border-2); color: var(--text-2); }
+button.tag-chip[aria-pressed="true"] { border-color: var(--forest); background: var(--forest); color: var(--on-forest-1); }
+button.tag-chip:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+
+/* The deck sits outside a panel, so only the results container is rebuilt
+   when a filter changes and the toolbar above it never moves. */
+.knowledge-results { min-width: 0; }
+/* Standing in for the deck, the compact empty state needs the frame it drops
+   when it sits inside a panel. */
+.knowledge-results > .empty-state.is-compact { border: 1px dashed var(--border-2); border-radius: var(--r-lg); }
+
+/* Two actions under one empty state, which the shared rule does not expect. */
+.knowledge-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
+.empty-state .knowledge-empty-actions .button { margin-top: 0; }
+
+/* Read dialog: the meta line and its link, then the prose sections. */
+.knowledge-dialog-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px var(--gap); }
+.knowledge-prose { display: grid; gap: 8px; }
+.knowledge-prose h3 { margin: 0; }
+.knowledge-content { display: grid; gap: 10px; }
+.knowledge-content-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+
+/* Editor: the link and its lookup button share a line, and the button lines up
+   with the input rather than with the label above it. */
+.knowledge-link-row { display: flex; flex-wrap: wrap; align-items: flex-start; }
+/* A basis narrow enough that the pair stays on one line down to 390px. */
+.knowledge-link-row > .field { flex: 1 1 180px; }
+/* The button pairs with the input, so it clears the field's caps label and
+   matches the control height rather than floating beside the hint below it. */
+.knowledge-link-row > .button { min-height: var(--control-h); margin-top: calc(var(--fs-caps) * 1.5 + 6px); }
+/* The lookup reports into a second hint that is empty until it has something
+   to say; an empty paragraph would still cost the field's row gap. */
+.knowledge-link-row .field-hint:empty { display: none; }
+
+/* Queue rows reuse `.today-row`; only the kind glyph in front is new. */
+.knowledge-row-glyph { flex: 0 0 auto; color: var(--text-3); font-size: var(--fs-500); line-height: 1; }
+
 /* ===== Markdown ===== */
 .markdown-body {
   min-width: 0;

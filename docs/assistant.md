@@ -38,7 +38,7 @@ It does two local-only things:
 The app bridge is `server/mcp-local.js`. It obtains the existing bearer
 credential from the selected local data directory and loads the training role
 from `assistant/AGENTS.md`; the token is not written into the plugin or printed.
-The Claude plugin also contains the four scoped workflows. ChatGPT receives the
+The Claude plugin also contains the five scoped workflows. ChatGPT receives the
 same top-level behavior through MCP server instructions and can retrieve a
 workflow with `corpus_workflow`.
 
@@ -114,9 +114,15 @@ The shared `assistant/AGENTS.md` requires the assistant to begin with a short
 data summary, make bounded queries, state rationale, assumptions, metadata, and
 evidence, and ask when a material goal or constraint is missing. It must not
 invent medical facts or prescriptions. It can submit or revise a proposal, then
-returns its proposal id and revision for human review.
+returns its proposal id and revision for human review. It searches the user's
+knowledge library only when asked to, for example when the user wants to know
+what their saved sources say or names a source; it then cites the source by
+title in its rationale and treats the library as the user's saved reading
+rather than verified fact or medical advice. It never consults the library on
+its own initiative. When asked to fill in a source, it follows the
+`corpus-annotate-knowledge` workflow and writes only the fields requested.
 
-The four scoped skills are:
+The five scoped skills are:
 
 | Skill | Use |
 | --- | --- |
@@ -124,6 +130,7 @@ The four scoped skills are:
 | `corpus-design-routine` | Draft a reviewable new or changed routine. |
 | `corpus-design-program` | Draft a reviewable multi-day program. |
 | `corpus-revise-proposal` | Revise a proposal after feedback, using its next revision. |
+| `corpus-annotate-knowledge` | On request, fill in a saved knowledge source: summary, tags, topics, metadata, or save a new one. |
 
 If a native client did not load the copied skill instructions, it can request
 one of those exact workflows with `corpus_workflow`. This is a fixed enum of
@@ -167,10 +174,18 @@ before revising.
 | `corpus_muscle_coverage` | Coverage counts for one routine or program from template metadata. |
 | `corpus_list_proposals`, `corpus_get_proposal` | Proposal summaries, rationale chunks, or paged proposed routine/program entities with revision and feedback. |
 | `corpus_submit_proposal` | Save a draft or requested revision only. |
+| `corpus_search_knowledge`, `corpus_get_knowledge_source` | Bounded search of the saved knowledge library and one source with a paged summary, notes, or stored text. |
+| `corpus_add_knowledge_source`, `corpus_annotate_knowledge_source`, `corpus_save_knowledge_content` | On request: save a new source, fill in a source's summary (stored as an assistant draft), tags, topics or metadata, or store its full text. Never the user's notes, rating or status. |
 | `corpus_workflow` | Return one fixed training skill when the native instruction loader is unavailable. |
 
 There are no tools for approvals, declines, publishing, settings, sync, Hevy
-calls, code edits, direct SQL, or arbitrary reads. The response context omits
+calls, code edits, direct SQL, or arbitrary reads. The knowledge write tools
+change the library directly, without a review step, so the instructions limit
+them to what the user asked for: the assistant may write a source's summary,
+tags, topics, metadata and full text, and a summary it writes is labelled an
+assistant draft in Corpus until the user edits it. A summary the user wrote is
+replaced only with an explicit `overwriteSummary` flag. Notes, rating and
+status are refused by the server. The response context omits
 the Hevy API key, local assistant credential, private settings, and raw
 workout archive.
 

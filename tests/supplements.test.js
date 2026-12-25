@@ -527,13 +527,13 @@ test('the export writes supplements.md with fields, frequency, status, and recen
   assert.ok(!output.includes(instant(-40, 9)), 'only the last 30 days of doses are exported');
 });
 
-test('a fresh database records schema version 8 and an older one is migrated', async (t) => {
+test('a fresh database records the current schema version and an older one is migrated', async (t) => {
   const { dataDir } = await withService(t);
-  assert.equal(meta(dataDir, 'schema_version'), '8');
+  assert.equal(meta(dataDir, 'schema_version'), '9');
   setMeta(dataDir, 'schema_version', '7');
   const upgraded = await createService({ dataDir });
   t.after(() => upgraded.close());
-  assert.equal(meta(dataDir, 'schema_version'), '8');
+  assert.equal(meta(dataDir, 'schema_version'), '9');
   assert.deepEqual(upgraded.getState().supplements, []);
 });
 
@@ -549,6 +549,7 @@ test('a version 8 database that predates the slot column gets it on the next ope
   const columns = () => new Set(db.prepare('PRAGMA table_info(supplement_doses)').all().map((column) => column.name));
   assert.ok(!columns().has('slot'), 'the old table has no slot column');
   db.close();
+  setMeta(dataDir, 'schema_version', '8');
   assert.equal(meta(dataDir, 'schema_version'), '8', 'the version alone does not say the column is there');
 
   const upgraded = await createService({ dataDir });

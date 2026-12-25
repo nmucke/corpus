@@ -34,7 +34,7 @@ test('packaged Claude manifest replaces prompts with local bridge configuration'
 });
 
 test('desktop plugin workflows stay identical to the isolated assistant workflows', async () => {
-  for (const name of ['corpus-analyze-training', 'corpus-design-program', 'corpus-design-routine', 'corpus-revise-proposal']) {
+  for (const name of ['corpus-analyze-training', 'corpus-design-program', 'corpus-design-routine', 'corpus-revise-proposal', 'corpus-annotate-knowledge']) {
     const canonical = await readFile(path.join(root, 'assistant', '.agents', 'skills', name, 'SKILL.md'), 'utf8');
     const plugin = await readFile(path.join(root, 'plugins', 'corpus-assistant', 'skills', name, 'SKILL.md'), 'utf8');
     assert.equal(plugin, canonical, `${name} differs from its canonical workflow`);

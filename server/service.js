@@ -13,10 +13,14 @@ import { isWorkoutMetricKey } from '../public/workout-metrics-catalog.js';
 import { DOSE_UNITS } from '../public/supplements-catalog.js';
 import { workoutWindow, mergeWindows, needsFetch, summariseWorkout, overviewRow, coverageCounts, blankMetrics, parseTimeMs } from './workout-metrics.js';
 import { validateSupplement, validateDose, frequencyLabel, supplementStatus, workoutDoses, scheduledDoses } from './supplements.js';
+import { displayHost } from '../public/knowledge-catalog.js';
+import { filterSources, sortSources, tagCounts } from '../public/knowledge-filters.js';
+import { validateSource, summaryAuthor, nextReadAt, validateContent, knowledgeMarkdown } from './knowledge.js';
+import { lookupUrl } from './knowledge-lookup.js';
 
 export { entityHash } from './proposals.js';
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const GOOGLE_SOURCE = 'google-health';
 const OAUTH_PENDING_MS = 10 * 60 * 1000;
 const METRICS_FIRST_SYNC_DAYS = 365;
@@ -107,7 +111,13 @@ function initialise(db) {
     CREATE TABLE IF NOT EXISTS supplements (id TEXT PRIMARY KEY, mode TEXT NOT NULL, name TEXT NOT NULL, brand TEXT NOT NULL DEFAULT '', type TEXT NOT NULL, dose_amount REAL NOT NULL, dose_unit TEXT NOT NULL, frequency_json TEXT NOT NULL, timing TEXT NOT NULL DEFAULT '', start_date TEXT NOT NULL, end_date TEXT, purchase_url TEXT, package_size REAL, ingredients TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS supplement_doses (id TEXT PRIMARY KEY, supplement_id TEXT NOT NULL REFERENCES supplements(id) ON DELETE CASCADE, taken_at TEXT NOT NULL, date TEXT NOT NULL, amount REAL NOT NULL, workout_id TEXT, slot TEXT, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS supplement_doses_workout ON supplement_doses(supplement_id, workout_id) WHERE workout_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS supplement_doses_by_date ON supplement_doses(supplement_id, date);`);
+    CREATE INDEX IF NOT EXISTS supplement_doses_by_date ON supplement_doses(supplement_id, date);
+    CREATE TABLE IF NOT EXISTS knowledge_sources (id TEXT PRIMARY KEY, mode TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT, url_key TEXT, creator TEXT NOT NULL DEFAULT '', published_on TEXT, duration_minutes INTEGER, topics_json TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', summary_by TEXT, notes TEXT NOT NULL DEFAULT '', rating INTEGER, status TEXT NOT NULL DEFAULT 'unread', read_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_sources_url ON knowledge_sources(mode, url_key) WHERE url_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS knowledge_sources_by_mode ON knowledge_sources(mode, created_at);
+    CREATE TABLE IF NOT EXISTS knowledge_source_tags (source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY (source_id, tag));
+    CREATE INDEX IF NOT EXISTS knowledge_tags_by_tag ON knowledge_source_tags(tag);
+    CREATE TABLE IF NOT EXISTS knowledge_content (source_id TEXT PRIMARY KEY REFERENCES knowledge_sources(id) ON DELETE CASCADE, text TEXT NOT NULL, origin TEXT NOT NULL, char_count INTEGER NOT NULL, updated_at TEXT NOT NULL);`);
   const programColumns = new Set(db.prepare('PRAGMA table_info(programs)').all().map((column) => column.name));
   const mappingColumns = new Set(db.prepare('PRAGMA table_info(local_routine_mappings)').all().map((column) => column.name));
   // `slot` arrived inside version 8, so the version alone does not prove it is there.
@@ -387,6 +397,16 @@ function parseFrequency(value) { try { const frequency = parse(value); return fr
 function publicSupplement(row, today) {
   const frequency = parseFrequency(row.frequency_json);
   return { id: row.id, name: row.name, brand: row.brand, type: row.type, dose_amount: row.dose_amount, dose_unit: row.dose_unit, frequency, frequency_label: frequencyLabel(frequency), timing: row.timing, start_date: row.start_date, end_date: row.end_date, status: supplementStatus(row, today), purchase_url: row.purchase_url, package_size: row.package_size, ingredients: row.ingredients, notes: row.notes, created_at: row.created_at, updated_at: row.updated_at };
+}
+
+const KNOWLEDGE_COLUMNS = 's.id, s.kind, s.title, s.url, s.creator, s.published_on, s.duration_minutes, s.topics_json, s.summary, s.summary_by, s.notes, s.rating, s.status, s.read_at, s.created_at, s.updated_at, c.char_count AS content_chars';
+// A stored topics array that cannot be read is treated as no topics rather
+// than failing the whole library read; nothing else on the row depends on it.
+function parseTopics(value) { try { const topics = parse(value); return Array.isArray(topics) ? topics : []; } catch { return []; } }
+// Never `topics_json`, never `url_key`: the dedupe key is an implementation
+// detail of the unique index, and the browser reads `host` instead of the URL.
+function publicSource(row, tags = []) {
+  return { id: row.id, kind: row.kind, title: row.title, url: row.url, host: displayHost(row.url), creator: row.creator, published_on: row.published_on, duration_minutes: row.duration_minutes, topics: parseTopics(row.topics_json), tags, summary: row.summary, summary_by: row.summary_by, notes: row.notes, rating: row.rating, status: row.status, read_at: row.read_at, has_content: row.content_chars != null, content_chars: row.content_chars ?? 0, created_at: row.created_at, updated_at: row.updated_at };
 }
 
 function markdownValue(value) {
@@ -770,6 +790,44 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
     const count = clampDays(days); const currentMode = mode();
     const to = localDate(); const from = addDays(to, -(count - 1));
     return { mode: currentMode, range: { from, to }, doses: doseRows(currentMode, from, to, to) };
+  };
+
+  // --- knowledge -------------------------------------------------------------
+  // Tags come from their own table, so one grouped read fills the whole list
+  // instead of a query per source.
+  const knowledgeTags = (currentMode, id = null) => {
+    const rows = id
+      ? db.prepare('SELECT source_id, tag FROM knowledge_source_tags WHERE source_id = ? ORDER BY tag').all(id)
+      : db.prepare('SELECT t.source_id, t.tag FROM knowledge_source_tags t JOIN knowledge_sources s ON s.id = t.source_id WHERE s.mode = ? ORDER BY t.tag').all(currentMode);
+    const byId = new Map();
+    for (const row of rows) {
+      if (!byId.has(row.source_id)) byId.set(row.source_id, []);
+      byId.get(row.source_id).push(row.tag);
+    }
+    return byId;
+  };
+  // Newest saved first, ties broken by id: the same order sortSources('added')
+  // gives the browser, so a paged search and the full list never disagree.
+  const knowledgeSources = (currentMode) => {
+    const tags = knowledgeTags(currentMode);
+    return db.prepare(`SELECT ${KNOWLEDGE_COLUMNS} FROM knowledge_sources s LEFT JOIN knowledge_content c ON c.source_id = s.id WHERE s.mode = ? ORDER BY s.created_at DESC, s.id`).all(currentMode)
+      .map((row) => publicSource(row, tags.get(row.id) ?? []));
+  };
+  const knowledgeSource = (id, currentMode) => {
+    const row = db.prepare(`SELECT ${KNOWLEDGE_COLUMNS} FROM knowledge_sources s LEFT JOIN knowledge_content c ON c.source_id = s.id WHERE s.id = ? AND s.mode = ?`).get(id, currentMode);
+    return row ? publicSource(row, knowledgeTags(currentMode, id).get(id) ?? []) : null;
+  };
+  const knowledgeNotFound = () => new ServiceError('not_found', 'Source was not found.', 404);
+  const requireSource = (id, currentMode) => {
+    if (!safeId(id)) throw new ServiceError('validation', 'Source id is invalid.');
+    const source = knowledgeSource(id, currentMode);
+    if (!source) throw knowledgeNotFound();
+    return source;
+  };
+  const knowledgeContent = (id, currentMode) => {
+    requireSource(id, currentMode);
+    const row = db.prepare('SELECT source_id, text, origin, char_count, updated_at FROM knowledge_content WHERE source_id = ?').get(id);
+    return row ?? { source_id: id, text: '', origin: null, char_count: 0, updated_at: null };
   };
 
   const programs = (currentMode) => db.prepare('SELECT id, title, description, days_json, start_date, duration_weeks, created_at, updated_at FROM programs WHERE mode = ? ORDER BY created_at').all(currentMode).map(({ days_json, ...program }) => ({ ...program, days: parse(days_json) }));
@@ -1321,10 +1379,94 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
         return { id, deleted: true };
       });
     },
+    getKnowledge() {
+      const currentMode = mode();
+      const sources = knowledgeSources(currentMode);
+      return { mode: currentMode, sources, tags: tagCounts(sources) };
+    },
+    getKnowledgeSource(id) { return requireSource(id, mode()); },
+    // The one definition of search: the browser's own filter and sort helpers,
+    // then a page, so the Library, this endpoint and the assistant tool agree.
+    searchKnowledge({ query = '', topic = '', tag = '', kind = '', status = '', limit = 10, offset = 0 } = {}) {
+      const size = Number.isFinite(Number(limit)) ? Math.min(50, Math.max(1, Math.trunc(Number(limit)))) : 10;
+      const start = Number.isFinite(Number(offset)) ? Math.max(0, Math.trunc(Number(offset))) : 0;
+      const matches = sortSources(filterSources(knowledgeSources(mode()), { query, topic, tag, kind, status }), 'added');
+      const items = matches.slice(start, start + size);
+      return { items, page: { offset: start, limit: size, total: matches.length, nextOffset: start + items.length < matches.length ? start + items.length : null } };
+    },
+    async saveKnowledgeSource(body = {}, { author = 'user' } = {}) {
+      return serialiseWrite(async () => {
+        const currentMode = mode();
+        const wantsUpdate = body && Object.hasOwn(body, 'id') && body.id != null && body.id !== '';
+        const existing = wantsUpdate ? knowledgeSource(safeId(body.id) ? body.id : '', currentMode) : null;
+        if (wantsUpdate && !existing) throw knowledgeNotFound();
+        const clean = validateSource(body, { existing, today: localDate(), fail });
+        const id = existing?.id ?? randomUUID();
+        // Checked before anything is written so the browser sees the other
+        // source's title instead of a bare unique-index failure.
+        if (clean.url_key) {
+          const conflict = db.prepare('SELECT title FROM knowledge_sources WHERE mode = ? AND url_key = ? AND id <> ?').get(currentMode, clean.url_key, id);
+          if (conflict) throw new ServiceError('duplicate_url', `This link is already in your library as "${conflict.title}".`, 409);
+        }
+        const now = isoNow();
+        const created = existing?.created_at ?? now;
+        const summary_by = summaryAuthor(clean.summary, existing, author);
+        const read_at = nextReadAt(clean.status, existing, now);
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          db.prepare('INSERT INTO knowledge_sources(id, mode, kind, title, url, url_key, creator, published_on, duration_minutes, topics_json, summary, summary_by, notes, rating, status, read_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, url=excluded.url, url_key=excluded.url_key, creator=excluded.creator, published_on=excluded.published_on, duration_minutes=excluded.duration_minutes, topics_json=excluded.topics_json, summary=excluded.summary, summary_by=excluded.summary_by, notes=excluded.notes, rating=excluded.rating, status=excluded.status, read_at=excluded.read_at, updated_at=excluded.updated_at')
+            .run(id, currentMode, clean.kind, clean.title, clean.url, clean.url_key, clean.creator, clean.published_on, clean.duration_minutes, json(clean.topics), clean.summary, summary_by, clean.notes, clean.rating, clean.status, read_at, created, now);
+          // Tags are replaced wholesale: the body carries the complete set the
+          // user sees in the editor, so a removed tag has to leave the table.
+          db.prepare('DELETE FROM knowledge_source_tags WHERE source_id = ?').run(id);
+          const addTag = db.prepare('INSERT INTO knowledge_source_tags(source_id, tag) VALUES (?, ?)');
+          for (const tag of clean.tags) addTag.run(id, tag);
+          db.exec('COMMIT');
+        } catch (error) {
+          try { db.exec('ROLLBACK'); } catch { /* no transaction to roll back */ }
+          throw error;
+        }
+        return knowledgeSource(id, currentMode);
+      });
+    },
+    async deleteKnowledgeSource(id) {
+      return serialiseWrite(async () => {
+        if (!safeId(id)) throw new ServiceError('validation', 'Source id is invalid.');
+        const result = db.prepare('DELETE FROM knowledge_sources WHERE id = ? AND mode = ?').run(id, mode());
+        if (!result.changes) throw knowledgeNotFound();
+        return { id, deleted: true };
+      });
+    },
+    getKnowledgeContent(id) { return knowledgeContent(id, mode()); },
+    async saveKnowledgeContent(id, body = {}) {
+      return serialiseWrite(async () => {
+        const currentMode = mode();
+        requireSource(id, currentMode);
+        const clean = validateContent(body, { fail });
+        // Empty text is a removal, not a row of nothing: `has_content` then
+        // reads false again and the source list loses its character count.
+        if (!clean.text) db.prepare('DELETE FROM knowledge_content WHERE source_id = ?').run(id);
+        else {
+          db.prepare('INSERT INTO knowledge_content(source_id, text, origin, char_count, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET text=excluded.text, origin=excluded.origin, char_count=excluded.char_count, updated_at=excluded.updated_at')
+            .run(id, clean.text, clean.origin, clean.text.length, isoNow());
+        }
+        return knowledgeContent(id, currentMode);
+      });
+    },
+    // A read that stores nothing, so demo mode may use it too.
+    async lookupKnowledgeUrl({ url } = {}) {
+      if (typeof url !== 'string' || !url.trim()) throw new ServiceError('validation', 'Link is required.');
+      if (url.trim().length > 2048) throw new ServiceError('validation', 'Link is too long.');
+      try {
+        return await lookupUrl(url, { fetchImpl });
+      } catch (error) {
+        throw error?.code === 'validation' ? new ServiceError('validation', error.message) : error;
+      }
+    },
     async exportMarkdown() {
       const exportDir = path.join(dataDir, 'exports');
       await mkdir(exportDir, { recursive: true });
-      const contents = { ...markdownFor(state()), 'metrics.md': metricsMarkdown(metrics({ days: 90 })), 'supplements.md': supplementsMarkdown(supplementDoses({ days: 30 }), supplements(mode())) }; const files = [];
+      const contents = { ...markdownFor(state()), 'metrics.md': metricsMarkdown(metrics({ days: 90 })), 'supplements.md': supplementsMarkdown(supplementDoses({ days: 30 }), supplements(mode())), 'knowledge.md': knowledgeMarkdown({ mode: mode(), sources: knowledgeSources(mode()) }) }; const files = [];
       for (const [name, contentsForFile] of Object.entries(contents)) {
         const target = path.join(exportDir, name); const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
         await writeFile(temp, `${contentsForFile}\n`, 'utf8'); await rename(temp, target); files.push(`exports/${name}`);

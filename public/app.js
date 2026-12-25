@@ -12,6 +12,7 @@ import {
 import { invalidateMetrics, renderMetricsDashboard, renderMetricsTrends } from "./metrics.js";
 import { invalidateWorkoutMetrics, renderMetricsWorkouts } from "./metrics-workouts.js";
 import { invalidateSupplementDoses, renderSupplements, renderSupplementsHistory } from "./supplements.js";
+import { invalidateKnowledge, renderKnowledge, renderKnowledgeQueue } from "./knowledge.js";
 import { workoutMetricsSection } from "./workout-metrics.js";
 import { renderPrograms as renderProgramsModule, renderProgramProgress } from "./programs.js";
 import { localDateKey, matchingPrograms, programTimeline } from "./program-timeline.js";
@@ -145,7 +146,7 @@ function titleCase(value) { return String(value || "").replaceAll("_", " ").repl
 
 function route() {
   const value = location.hash.slice(1).split("/")[0];
-  return ["overview", "sessions", "programs", "proposals", "exercises", "metrics", "metrics-trends", "metrics-workouts", "supplements", "supplements-history", "settings"].includes(value) ? value : "overview";
+  return ["overview", "sessions", "programs", "proposals", "exercises", "metrics", "metrics-trends", "metrics-workouts", "supplements", "supplements-history", "knowledge", "knowledge-queue", "settings"].includes(value) ? value : "overview";
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -314,6 +315,7 @@ async function setMode(enableDemo, control = modeToggle) {
     invalidateMetrics();
     invalidateWorkoutMetrics();
     invalidateSupplementDoses();
+    invalidateKnowledge();
     await loadState();
     const copy = MODE_COPY.toast[enableDemo ? "demo" : "live"];
     toast(copy.title, copy.body);
@@ -897,6 +899,8 @@ function render() {
     case "metrics-workouts": view = renderMetricsWorkouts(context()); break;
     case "supplements": view = renderSupplements(context()); break;
     case "supplements-history": view = renderSupplementsHistory(context()); break;
+    case "knowledge": view = renderKnowledge(context()); break;
+    case "knowledge-queue": view = renderKnowledgeQueue(context()); break;
     case "settings": view = renderSettingsModule(context()); break;
     default: view = renderOverview();
   }

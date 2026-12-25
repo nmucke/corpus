@@ -2,15 +2,26 @@ import { readFile } from 'node:fs/promises';
 import { entityHash as canonicalEntityHash } from './proposals.js';
 import { filterByPeriod, isExternalLoadExercise, isWorkingSet, setVolume, templateMap, weeklySeries } from '../public/analytics.js';
 import { buildMuscleCoverage } from '../public/muscle-coverage.js';
+import { SOURCE_KIND_KEYS, SOURCE_STATUS_KEYS, TOPIC_KEYS } from '../public/knowledge-catalog.js';
+import { summaryPreview } from '../public/knowledge-filters.js';
 
 const MAX_RESULT_BYTES = 12 * 1024;
 const MAX_NOTE_LENGTH = 400;
+const MAX_SUMMARY_PREVIEW = 300;
+const KNOWLEDGE_SECTIONS = ['summary', 'notes', 'content'];
+const KNOWLEDGE_STATUSES = ['', ...SOURCE_STATUS_KEYS, 'all'];
+// A bridge line and the assistant envelope both cap at 256 KB, so stored text
+// arriving through a tool has to stay well under that; longer text is pasted
+// into Corpus instead.
+const KNOWLEDGE_TEXT_MAX = 120_000;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const WORKFLOW_FILES = Object.freeze({
   'corpus-analyze-training': new URL('../assistant/.agents/skills/corpus-analyze-training/SKILL.md', import.meta.url),
   'corpus-design-routine': new URL('../assistant/.agents/skills/corpus-design-routine/SKILL.md', import.meta.url),
   'corpus-design-program': new URL('../assistant/.agents/skills/corpus-design-program/SKILL.md', import.meta.url),
   'corpus-revise-proposal': new URL('../assistant/.agents/skills/corpus-revise-proposal/SKILL.md', import.meta.url),
+  'corpus-annotate-knowledge': new URL('../assistant/.agents/skills/corpus-annotate-knowledge/SKILL.md', import.meta.url),
 });
 
 export class AssistantToolError extends Error {
@@ -46,6 +57,11 @@ function text(value, label, { required = false, max = 160 } = {}) {
 function integer(value, label, { min = 0, max = Number.MAX_SAFE_INTEGER, fallback } = {}) {
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value < min || value > max) throw new AssistantToolError('validation', `${label} must be an integer from ${min} to ${max}.`);
+  return value;
+}
+function choice(value, label, values) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !values.includes(value)) throw new AssistantToolError('validation', `${label} is invalid.`);
   return value;
 }
 function boundedPage(args, { limit = 10, maximum = 20 } = {}) {
@@ -186,6 +202,63 @@ function proposalProgramDetail(entry, offset, limit, textOffset, textLimit) {
   const days = page(array(after.days), offset, limit);
   return { key: entry.key, targetId: entry.targetId ?? null, baseHash: entry.baseHash ?? null, before: entry.before ? programSummary(entry.before) : null, after: { title: after.title ?? '', description: textDetail(after.description, textOffset, textLimit), start_date: after.start_date ?? null, duration_weeks: after.duration_weeks ?? null, days: days.items, page: days.page } };
 }
+/** The compact library row. Never the full summary, notes, or stored text. */
+function knowledgeRow(source) {
+  return {
+    id: source.id, kind: source.kind ?? null, title: source.title ?? '', creator: source.creator ?? '', host: source.host ?? '',
+    url: source.url ?? null, published_on: source.published_on ?? null, duration_minutes: source.duration_minutes ?? null,
+    topics: array(source.topics), tags: array(source.tags), rating: source.rating ?? null, status: source.status ?? null,
+    summary_by: source.summary_by ?? null, summaryPreview: summaryPreview(source, MAX_SUMMARY_PREVIEW), hasContent: Boolean(source.has_content),
+  };
+}
+async function knowledgeCall(service, method, ...args) {
+  if (!service || typeof service[method] !== 'function') throw new AssistantToolError('unavailable', 'Knowledge library is unavailable.', 503);
+  try { return await service[method](...args); }
+  catch (error) {
+    if (error?.code === 'not_found') throw new AssistantToolError('not_found', 'Source was not found.', 404);
+    // The service's own messages are user-facing already ("Title is required.",
+    // the duplicate-link title); only the transport codes are translated.
+    if (error?.code === 'validation') throw new AssistantToolError('validation', error.message);
+    if (error?.code === 'duplicate_url') throw new AssistantToolError('conflict', error.message, 409);
+    throw error;
+  }
+}
+function stringList(value, label, { max, itemMax = 40, allowed = null } = {}) {
+  if (!Array.isArray(value)) throw new AssistantToolError('validation', `${label} must be a list.`);
+  if (value.length > max) throw new AssistantToolError('validation', `${label} may hold at most ${max} entries.`);
+  return value.map((item) => {
+    if (typeof item !== 'string' || !item.trim() || item.length > itemMax) throw new AssistantToolError('validation', `${label} entries must be short text.`);
+    if (allowed && !allowed.includes(item)) throw new AssistantToolError('validation', `${label} entry "${item}" is not supported.`);
+    return item.trim();
+  });
+}
+/**
+ * The fields an assistant may write on a source: what the source *is* and what
+ * it *says*. Never the user's own notes, rating, status or reading history;
+ * those keys are refused by `only` before this runs. Only keys the caller sent
+ * are returned, so the service's partial update leaves the rest untouched.
+ */
+function knowledgePatch(args) {
+  const patch = {};
+  if (args.title !== undefined) patch.title = text(args.title, 'title', { required: true, max: 200 });
+  if (args.kind !== undefined) patch.kind = choice(args.kind, 'kind', SOURCE_KIND_KEYS);
+  if (args.creator !== undefined) patch.creator = text(args.creator, 'creator', { max: 160 }) ?? '';
+  if (args.published_on !== undefined) {
+    if (args.published_on !== null && (typeof args.published_on !== 'string' || !DATE_PATTERN.test(args.published_on))) throw new AssistantToolError('validation', 'published_on must be YYYY-MM-DD or null.');
+    patch.published_on = args.published_on;
+  }
+  if (args.duration_minutes !== undefined) patch.duration_minutes = args.duration_minutes === null ? null : integer(args.duration_minutes, 'duration_minutes', { min: 1, max: 100_000 });
+  if (args.topics !== undefined) patch.topics = stringList(args.topics, 'topics', { max: 8, allowed: TOPIC_KEYS });
+  if (args.tags !== undefined) patch.tags = stringList(args.tags, 'tags', { max: 20 });
+  if (args.summary !== undefined) patch.summary = text(args.summary, 'summary', { max: 8000 }) ?? '';
+  return patch;
+}
+/** The library is not part of `getState()`, so the count is one bounded search. */
+async function knowledgeCount(service) {
+  if (!service || typeof service.searchKnowledge !== 'function') return 0;
+  const total = (await service.searchKnowledge({ status: 'all', limit: 1 }))?.page?.total;
+  return Number.isInteger(total) ? total : 0;
+}
 function bounded(value) {
   const encoded = JSON.stringify(value);
   if (Buffer.byteLength(encoded) <= MAX_RESULT_BYTES) return value;
@@ -250,6 +323,18 @@ const proposalInputSchema = {
   },
 };
 
+const knowledgeFieldSchemas = {
+  title: { type: 'string', minLength: 1, maxLength: 200 },
+  kind: { type: 'string', enum: SOURCE_KIND_KEYS },
+  creator: { type: 'string', maxLength: 160 },
+  published_on: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+  duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 100000 },
+  topics: { type: 'array', maxItems: 8, items: { type: 'string', enum: TOPIC_KEYS } },
+  tags: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } },
+  summary: { type: 'string', maxLength: 8000 },
+};
+const KNOWLEDGE_FIELD_KEYS = Object.keys(knowledgeFieldSchemas);
+
 export const ASSISTANT_TOOLS = [
   { name: 'corpus_summary', description: 'Return a compact training profile and recent aggregate, without raw workout history.', inputSchema: schemas.empty },
   { name: 'corpus_search_exercises', description: 'Search imported exercise templates by title, muscle, or equipment.', inputSchema: { type: 'object', additionalProperties: false, required: ['query'], properties: { query: { type: 'string', minLength: 1, maxLength: 160 }, muscle: { type: 'string', maxLength: 100 }, equipment: { type: 'string', maxLength: 100 }, limit: { type: 'integer', minimum: 1, maximum: 20 }, offset: { type: 'integer', minimum: 0 } } } },
@@ -263,6 +348,11 @@ export const ASSISTANT_TOOLS = [
   { name: 'corpus_get_proposal', description: 'Get a bounded proposal summary, rationale page, or one paged proposed routine/program entity for revision.', inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, kind: { type: 'string', enum: ['summary', 'rationale', 'routine', 'program'] }, index: { type: 'integer', minimum: 0 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 10 }, setOffset: { type: 'integer', minimum: 0 }, setLimit: { type: 'integer', minimum: 1, maximum: 10 }, textOffset: { type: 'integer', minimum: 0 }, textLimit: { type: 'integer', minimum: 1, maximum: 1000 } } } },
   { name: 'corpus_submit_proposal', description: 'Save a reviewable draft proposal. This does not approve, publish, or sync it.', inputSchema: proposalInputSchema },
   { name: 'corpus_get_profile', description: 'Return a compact profile preview or one paged goals, equipment, constraints, or schedule field without credentials.', inputSchema: { type: 'object', additionalProperties: false, properties: { field: { type: 'string', enum: ['goals', 'equipment', 'constraints', 'schedule'] }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 2000 } } } },
+  { name: 'corpus_search_knowledge', description: 'Search the saved knowledge library of videos, podcasts, articles, and papers by text, topic, tag, kind, or status.', inputSchema: { type: 'object', additionalProperties: false, properties: { query: { type: 'string', maxLength: 160 }, topic: { type: 'string', enum: TOPIC_KEYS }, tag: { type: 'string', maxLength: 40 }, kind: { type: 'string', enum: SOURCE_KIND_KEYS }, status: { type: 'string', enum: KNOWLEDGE_STATUSES }, limit: { type: 'integer', minimum: 1, maximum: 10 }, offset: { type: 'integer', minimum: 0 } } } },
+  { name: 'corpus_get_knowledge_source', description: 'Get one saved source and a bounded text page of its summary, notes, or stored full text.', inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, section: { type: 'string', enum: KNOWLEDGE_SECTIONS }, textOffset: { type: 'integer', minimum: 0 }, textLimit: { type: 'integer', minimum: 1, maximum: 2000 } } } },
+  { name: 'corpus_add_knowledge_source', description: 'Save a new source (link, title, kind, creator, topics, tags, summary) to the knowledge library. Only when the user asks to save it.', inputSchema: { type: 'object', additionalProperties: false, required: ['title'], properties: { url: { type: 'string', maxLength: 2048 }, ...knowledgeFieldSchemas } } },
+  { name: 'corpus_annotate_knowledge_source', description: 'Fill in a saved source on request: write or revise its summary (stored as an assistant draft), add tags and topics, or correct its title, kind, creator, date or duration. Never touches the user\'s notes, rating or status.', inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, ...knowledgeFieldSchemas, overwriteSummary: { type: 'boolean', description: 'Required to replace a summary the user wrote themselves.' }, replaceTags: { type: 'boolean', description: 'Replace the tag list instead of adding to it.' } } } },
+  { name: 'corpus_save_knowledge_content', description: 'Store the full text or transcript of a saved source so it can be summarised later. Text longer than 120000 characters must be pasted in Corpus instead.', inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'text'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, text: { type: 'string', minLength: 1, maxLength: KNOWLEDGE_TEXT_MAX } } } },
   { name: 'corpus_workflow', description: 'Read one fixed Corpus assistant workflow when workspace skill instructions are unavailable.', inputSchema: { type: 'object', additionalProperties: false, required: ['name'], properties: { name: { type: 'string', enum: Object.keys(WORKFLOW_FILES) } } } },
 ];
 
@@ -275,7 +365,7 @@ export async function callAssistantTool(service, name, args = {}) {
   switch (name) {
     case 'corpus_summary': {
       only(args, []);
-      result = { mode: state.mode === 'live' ? 'live' : 'demo', timestamp: new Date().toISOString(), counts: { workouts: array(state.workouts).length, routines: array(state.routines).length, exerciseTemplates: templates(state).length, programs: array(state.programs).length, proposals: array(state.proposals).length }, profile: publicProfile(state, 200), programs: array(state.programs).slice(0, 5).map(programSummary), recent8Weeks: trainingAggregate(array(state.workouts), 8, templateMap(templates(state))) };
+      result = { mode: state.mode === 'live' ? 'live' : 'demo', timestamp: new Date().toISOString(), counts: { workouts: array(state.workouts).length, routines: array(state.routines).length, exerciseTemplates: templates(state).length, programs: array(state.programs).length, proposals: array(state.proposals).length, knowledgeSources: await knowledgeCount(service) }, profile: publicProfile(state, 200), programs: array(state.programs).slice(0, 5).map(programSummary), recent8Weeks: trainingAggregate(array(state.workouts), 8, templateMap(templates(state))) };
       break;
     }
     case 'corpus_search_exercises': {
@@ -341,6 +431,64 @@ export async function callAssistantTool(service, name, args = {}) {
       if (!['goals', 'equipment', 'constraints', 'schedule'].includes(args.field)) throw new AssistantToolError('validation', 'Profile field is invalid.');
       const profile = state.trainingProfile && typeof state.trainingProfile === 'object' ? state.trainingProfile : {}; const source = typeof profile[args.field] === 'string' ? profile[args.field] : ''; const offset = integer(args.offset, 'offset', { fallback: 0 }); const limit = integer(args.limit, 'limit', { min: 1, max: 2000, fallback: 1000 }); const value = source.slice(offset, offset + limit);
       result = { field: args.field, value, page: { offset, limit, total: source.length, nextOffset: offset + value.length < source.length ? offset + value.length : null } }; break;
+    }
+    case 'corpus_search_knowledge': {
+      only(args, ['query', 'topic', 'tag', 'kind', 'status', 'limit', 'offset']);
+      const query = text(args.query, 'query'); const tag = text(args.tag, 'tag', { max: 40 });
+      const topic = choice(args.topic, 'topic', TOPIC_KEYS); const kind = choice(args.kind, 'kind', SOURCE_KIND_KEYS); const status = choice(args.status, 'status', KNOWLEDGE_STATUSES);
+      const { offset, limit } = boundedPage(args, { limit: 10, maximum: 10 });
+      // The service owns the one definition of search; pass only what was asked.
+      const search = { offset, limit };
+      if (query) search.query = query; if (topic !== null) search.topic = topic; if (tag) search.tag = tag;
+      if (kind !== null) search.kind = kind; if (status !== null) search.status = status;
+      const found = await knowledgeCall(service, 'searchKnowledge', search);
+      result = { items: array(found?.items).map(knowledgeRow), page: found?.page ?? { offset, limit, total: 0, nextOffset: null } }; break;
+    }
+    case 'corpus_get_knowledge_source': {
+      only(args, ['id', 'section', 'textOffset', 'textLimit']);
+      const id = text(args.id, 'id', { required: true, max: 255 }); const section = choice(args.section, 'section', KNOWLEDGE_SECTIONS) ?? 'summary';
+      const textOffset = integer(args.textOffset, 'textOffset', { fallback: 0 }); const textLimit = integer(args.textLimit, 'textLimit', { min: 1, max: 2000, fallback: 2000 });
+      const source = await knowledgeCall(service, 'getKnowledgeSource', id);
+      if (!source || typeof source !== 'object') throw new AssistantToolError('not_found', 'Source was not found.', 404);
+      const body = section === 'content' ? (await knowledgeCall(service, 'getKnowledgeContent', id))?.text : source[section];
+      const detail = textDetail(body, textOffset, textLimit);
+      result = { ...knowledgeRow(source), section, text: detail.value, page: detail.page }; break;
+    }
+    case 'corpus_add_knowledge_source': {
+      only(args, ['url', ...KNOWLEDGE_FIELD_KEYS]);
+      const patch = knowledgePatch(args);
+      if (!patch.title) throw new AssistantToolError('validation', 'title is required.');
+      const url = text(args.url, 'url', { max: 2048 });
+      const saved = await knowledgeCall(service, 'saveKnowledgeSource', { ...(url ? { url } : {}), ...patch }, { author: 'assistant' });
+      result = { ...knowledgeRow(saved), created: true }; break;
+    }
+    case 'corpus_annotate_knowledge_source': {
+      only(args, ['id', 'overwriteSummary', 'replaceTags', ...KNOWLEDGE_FIELD_KEYS]);
+      const id = text(args.id, 'id', { required: true, max: 255 });
+      for (const flag of ['overwriteSummary', 'replaceTags']) if (args[flag] !== undefined && typeof args[flag] !== 'boolean') throw new AssistantToolError('validation', `${flag} must be true or false.`);
+      const patch = knowledgePatch(args);
+      if (!Object.keys(patch).length) throw new AssistantToolError('validation', 'Provide at least one field to write.');
+      const existing = await knowledgeCall(service, 'getKnowledgeSource', id);
+      if (!existing || typeof existing !== 'object') throw new AssistantToolError('not_found', 'Source was not found.', 404);
+      // A summary the user typed is theirs. An assistant draft may be revised
+      // freely; replacing the user's words needs their say-so, passed as a flag.
+      if (patch.summary !== undefined && existing.summary && existing.summary_by === 'user' && args.overwriteSummary !== true) {
+        throw new AssistantToolError('conflict', 'The user wrote this summary. Ask before replacing it, then pass overwriteSummary: true.', 409);
+      }
+      // Applying tags means adding: the service keeps the first 20 after
+      // normalising, so the existing ones come first and survive.
+      if (patch.tags && args.replaceTags !== true) patch.tags = [...array(existing.tags), ...patch.tags];
+      if (patch.topics) patch.topics = [...array(existing.topics), ...patch.topics];
+      const saved = await knowledgeCall(service, 'saveKnowledgeSource', { id, ...patch }, { author: 'assistant' });
+      result = { ...knowledgeRow(saved), written: Object.keys(patch) }; break;
+    }
+    case 'corpus_save_knowledge_content': {
+      only(args, ['id', 'text']);
+      const id = text(args.id, 'id', { required: true, max: 255 });
+      if (typeof args.text !== 'string' || !args.text.trim()) throw new AssistantToolError('validation', 'text is required.');
+      if (args.text.length > KNOWLEDGE_TEXT_MAX) throw new AssistantToolError('validation', `text may hold at most ${KNOWLEDGE_TEXT_MAX} characters; paste longer text in Corpus.`);
+      const saved = await knowledgeCall(service, 'saveKnowledgeContent', id, { text: args.text, origin: 'assistant' });
+      result = { id, char_count: saved?.char_count ?? 0, origin: saved?.origin ?? 'assistant', updated_at: saved?.updated_at ?? null }; break;
     }
     case 'corpus_workflow': {
       only(args, ['name']);

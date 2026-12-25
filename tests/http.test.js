@@ -138,3 +138,78 @@ test('supplement routes read doses, save, log, and delete without confusing ids'
   assert.equal((await fetch(`${base}/api/supplements/doses`, { headers: { Origin: 'https://attacker.example' } })).status, 403);
   assert.equal(calls.length, 4, 'the cross-site read never reached the service');
 });
+
+test('knowledge routes read, save, look up, and never read `lookup` as a source id', async (t) => {
+  const calls = [];
+  const record = (name, ...args) => { calls.push([name, ...args]); return { ok: name }; };
+  const app = createApp({
+    getState: () => ({ mode: 'live' }),
+    getKnowledge: () => ({ mode: 'live', sources: [{ id: 'k1', title: 'Creatine, revisited' }], tags: [{ tag: 'creatine', count: 1 }] }),
+    getKnowledgeSource: (id) => {
+      if (id !== 'k 1') throw Object.assign(new Error('Source was not found.'), { status: 404, code: 'not_found' });
+      return { id, title: 'Creatine, revisited' };
+    },
+    getKnowledgeContent: (id) => ({ source_id: id, text: 'A transcript.', origin: 'user', char_count: 13, updated_at: '2026-09-16T10:00:00.000Z' }),
+    saveKnowledgeContent: (id, payload) => { calls.push(['saveKnowledgeContent', id, payload.text.length]); return { source_id: id, char_count: payload.text.length }; },
+    saveKnowledgeSource: (payload) => {
+      calls.push(['saveKnowledgeSource', payload]);
+      if (payload.title === 'Duplicate') throw Object.assign(new Error('This link is already in your library as "Creatine, revisited".'), { status: 409, code: 'duplicate_url' });
+      return { id: 'k1', title: payload.title };
+    },
+    lookupKnowledgeUrl: (payload) => { calls.push(['lookupKnowledgeUrl', payload]); return { url: payload.url, via: 'page', title: 'Creatine, revisited' }; },
+    deleteKnowledgeSource: (id) => record('deleteKnowledgeSource', id),
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => app.close(resolve)));
+  const base = `http://127.0.0.1:${app.address().port}`;
+  const jsonHeaders = { 'Content-Type': 'application/json' };
+
+  const library = await fetch(`${base}/api/knowledge`);
+  assert.equal(library.status, 200);
+  assert.deepEqual((await library.json()).tags, [{ tag: 'creatine', count: 1 }]);
+
+  const one = await fetch(`${base}/api/knowledge/k%201`);
+  assert.deepEqual(await one.json(), { id: 'k 1', title: 'Creatine, revisited' });
+  const missing = await fetch(`${base}/api/knowledge/nope`);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: 'Source was not found.', code: 'not_found' });
+
+  const content = await fetch(`${base}/api/knowledge/k1/content`);
+  assert.equal((await content.json()).char_count, 13);
+  const savedText = await fetch(`${base}/api/knowledge/k%201/content`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ text: 'hello' }) });
+  assert.deepEqual(await savedText.json(), { source_id: 'k 1', char_count: 5 });
+  // The content PUT takes a two-megabyte body; the default 64 KB limit would refuse a transcript.
+  const big = await fetch(`${base}/api/knowledge/k1/content`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ text: 'x'.repeat(200_000) }) });
+  assert.equal(big.status, 200);
+  assert.equal((await big.json()).char_count, 200_000);
+
+  const saved = await fetch(`${base}/api/knowledge`, { method: 'POST', headers: jsonHeaders, body: '{"title":"Creatine, revisited"}' });
+  assert.deepEqual(await saved.json(), { id: 'k1', title: 'Creatine, revisited' });
+  const duplicate = await fetch(`${base}/api/knowledge`, { method: 'POST', headers: jsonHeaders, body: '{"title":"Duplicate"}' });
+  assert.equal(duplicate.status, 409);
+  assert.deepEqual(await duplicate.json(), { error: 'This link is already in your library as "Creatine, revisited".', code: 'duplicate_url' });
+
+  // The literal `lookup` segment is a route of its own, never a source id.
+  const lookup = await fetch(`${base}/api/knowledge/lookup`, { method: 'POST', headers: jsonHeaders, body: '{"url":"https://example.com/post"}' });
+  assert.equal(lookup.status, 200);
+  assert.equal((await lookup.json()).via, 'page');
+  assert.equal((await fetch(`${base}/api/knowledge/lookup`)).status, 404, 'a GET of the lookup path is not a source read');
+
+  const removed = await fetch(`${base}/api/knowledge/k%201`, { method: 'DELETE' });
+  assert.deepEqual(await removed.json(), { ok: 'deleteKnowledgeSource' });
+
+  assert.deepEqual(calls, [
+    ['saveKnowledgeContent', 'k 1', 5],
+    ['saveKnowledgeContent', 'k1', 200_000],
+    ['saveKnowledgeSource', { title: 'Creatine, revisited' }],
+    ['saveKnowledgeSource', { title: 'Duplicate' }],
+    ['lookupKnowledgeUrl', { url: 'https://example.com/post' }],
+    ['deleteKnowledgeSource', 'k 1'],
+  ], 'ids are decoded and the cross-site write never reached the service');
+
+  assert.equal((await fetch(`${base}/api/knowledge`, { headers: { Origin: 'https://attacker.example' } })).status, 403);
+  assert.equal((await fetch(`${base}/api/knowledge/k1/content`, { method: 'PUT', headers: { ...jsonHeaders, 'Sec-Fetch-Site': 'cross-site' }, body: '{"text":"x"}' })).status, 403);
+  assert.equal((await fetch(`${base}/api/knowledge/k1/content`, { method: 'PUT', body: '{}' })).status, 415);
+  assert.equal((await fetch(`${base}/api/knowledge/k1/extra/deep`)).status, 404);
+  assert.equal(calls.length, 6, 'the cross-site and malformed requests never reached the service');
+});
