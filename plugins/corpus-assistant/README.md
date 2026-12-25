@@ -6,7 +6,7 @@ bridge; the checked-in manifest uses installation-time path settings, while
 `npm run assistant:setup` creates a machine-local zip with concrete paths under
 ignored `data/assistant-apps/`.
 
-Its workflows read bounded training data and the user's knowledge library of
+Its workflows read bounded training data, including how earlier programs went, and the user's knowledge library of
 saved videos, podcasts, articles, and papers, can save a proposal for review,
 and, when asked, can fill in a source's summary, tags and topics.
 

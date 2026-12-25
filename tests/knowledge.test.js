@@ -379,9 +379,9 @@ test('the export writes knowledge.md alongside the other files', async (t) => {
   assert.ok(output.indexOf('## Archived') < output.indexOf('## Old post'));
 });
 
-test('a fresh database records schema version 9 and a version 8 one is migrated in place', async (t) => {
+test('a fresh database records the current schema version and a version 8 one is migrated in place', async (t) => {
   const { service, dataDir } = await withService(t);
-  assert.equal(meta(dataDir, 'schema_version'), '9');
+  assert.equal(meta(dataDir, 'schema_version'), '10');
   const kept = await service.saveKnowledgeSource(video());
   await service.saveKnowledgeContent(kept.id, { text: 'A transcript.' });
   const program = await service.saveProgram({ title: 'Demo week', description: 'Build consistency', days: [{ label: 'Monday', routineId: service.getState().routines[0].id }] });
@@ -395,7 +395,7 @@ test('a fresh database records schema version 9 and a version 8 one is migrated 
 
   const upgraded = await createService({ dataDir });
   t.after(() => upgraded.close());
-  assert.equal(meta(dataDir, 'schema_version'), '9');
+  assert.equal(meta(dataDir, 'schema_version'), '10');
   assert.deepEqual(upgraded.getKnowledge(), { mode: 'demo', sources: [], tags: [] });
   assert.equal(upgraded.getState().programs[0].id, program.id, 'the rows that were already there are untouched');
   const after = new DatabaseSync(path.join(dataDir, 'corpus.sqlite'));
@@ -411,7 +411,7 @@ test('a data directory from a newer Corpus is refused rather than downgraded', a
   const { service, dataDir } = await withService(t);
   service.close();
   const db = new DatabaseSync(path.join(dataDir, 'corpus.sqlite'));
-  db.prepare('UPDATE meta SET value = ? WHERE key = ?').run('10', 'schema_version');
+  db.prepare('UPDATE meta SET value = ? WHERE key = ?').run('11', 'schema_version');
   db.close();
   await assert.rejects(createService({ dataDir }), { code: 'schema_version' });
 });

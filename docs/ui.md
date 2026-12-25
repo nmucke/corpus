@@ -23,6 +23,8 @@ through `mountChart`, which picks full or compact geometry from the measured con
 - Content sits in `.panel` with `panelHeader`; in-page titles outside a panel use `sectionHeading`.
 - Card decks use `.card-grid` (intrinsic columns, no breakpoints) and `.card` → `.label-caps` kicker
   → `h3.card-title` → `.card-meta` → body → `.card-actions` (small buttons).
+- State grids (attendance, doses) give each state its own shape or glyph as well as a colour, name every
+  cell for screen readers, and scroll inside their own container when they outgrow the panel.
 - Modules never set outer margins or inline styles; spacing comes from the `.view` and `.panel-stack`
   gaps.
 

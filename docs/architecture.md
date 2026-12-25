@@ -21,7 +21,7 @@ Review interface         Hevy API adapter
 Corpus MCP bridge  <---  Codex / Claude Code training session
 ```
 
-The frontend owns presentation and interaction: dashboard cards, progress charts, workout and routine views, local programs, health metrics dashboard and trends, unit preferences, demo mode, settings, sync, and export actions. The backend owns validation, persistence, sync state, atomic imports, and file permissions. The browser never talks directly to Hevy or Google Health; API keys and OAuth tokens stay on the backend side of the local process.
+The frontend owns presentation and interaction: dashboard cards, progress charts, workout and routine views, local programs and their analysis, health metrics dashboard and trends, unit preferences, demo mode, settings, sync, and export actions. The backend owns validation, persistence, sync state, atomic imports, and file permissions. The browser never talks directly to Hevy or Google Health; API keys and OAuth tokens stay on the backend side of the local process.
 
 ## Local API
 
@@ -37,6 +37,7 @@ The browser uses the following loopback-only endpoints. They are intentionally s
 | `POST` | `/api/demo` | Select demo or live mode with `{ "enabled": true\|false }`. |
 | `POST` | `/api/programs` | Create or update a local program with ordered `{ label, routineId }` days and optional `start_date` / `duration_weeks`. |
 | `DELETE` | `/api/programs/:id` | Delete a local program in the active mode. |
+| `GET` | `/api/programs/:id/analysis` | Read one program's analysis and when it last changed; refreshes the stored copy when the content changed. |
 | `POST` | `/api/export` | Regenerate Markdown files under `data/exports/`. |
 | `GET` | `/api/metrics?days=90` | Read daily health metric series for the active mode (`days` clamped to 7–730). |
 | `POST` | `/api/metrics/sync` | Sync Google Health into the local database. |
@@ -87,6 +88,7 @@ SQLite is the source of truth for the implemented workout module. The database i
 - imported Hevy workouts and their exercises and sets;
 - Hevy routines and exercise templates;
 - local programs, which group routines into ordered training days and optional dated training blocks;
+- one derived analysis per program, with a snapshot of its plan;
 - a training profile plus proposals, immutable revision history, request ledger, and accepted local-routine overlays;
 - imported daily health metrics and their sources, plus intra-workout samples and the ledger of fetched workout windows;
 - sync metadata and source identifiers;
@@ -136,6 +138,17 @@ vocabulary stays on the row. Full text and transcripts live in
 `knowledge_content`, apart from the row, so a long transcript never rides on the
 list payload and the library never rides on `/api/state`. Every summary records
 whether the user or the assistant wrote it. See [knowledge.md](knowledge.md).
+
+Schema version 10 adds `program_analyses`: one row per program with its mode,
+analysis version, status, headline columns, the analysis as JSON, and a snapshot
+of the plan. The row cascades with its program. It is derived and refreshed best
+effort after a sync, a saved program, an accepted draft or a published routine,
+and again on every read, but written only when its content changed, so
+`updated_at` says when the picture last moved. The plan snapshot is the exception
+to "derived": once a program is completed it is kept while the program's days and
+dates stay the same, so editing a routine for the next block does not rewrite the
+last one. `server/program-analysis.js` and `server/program-progress.js` hold the
+rules as pure functions. See [program-analysis.md](program-analysis.md).
 
 The shared `public/program-timeline.js` helpers derive inclusive end dates, statuses, and session associations. Calendar-day arithmetic avoids daylight-saving drift. A session belongs to each scheduled program with a matching routine ID and a date within the block, using the laptop's timezone. These associations are derived from the current program definition rather than persisted historical assignments. Program edits therefore recalculate them. Program weeks start on the block's start date, independently of the dashboard's Monday-based weeks. Each matching session counts once per program even if multiple days use its routine; overlapping programs may each count it. Program activity excludes future timestamps, and time progress counts calendar days through today rather than measuring adherence.
 

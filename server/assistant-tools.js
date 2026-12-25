@@ -10,6 +10,20 @@ const MAX_NOTE_LENGTH = 400;
 const MAX_SUMMARY_PREVIEW = 300;
 const KNOWLEDGE_SECTIONS = ['summary', 'notes', 'content'];
 const KNOWLEDGE_STATUSES = ['', ...SOURCE_STATUS_KEYS, 'all'];
+const ANALYSIS_SECTIONS = ['overview', 'weeks', 'exercises', 'muscles', 'next', 'recovery'];
+// Short enough to answer whole. `recovery` is a section of its own because it is
+// the only health data any assistant tool returns: it is never part of another answer.
+const UNPAGED_ANALYSIS_SECTIONS = ['overview', 'recovery'];
+// Said once per answer rather than on every row.
+const ANALYSIS_UNITS = 'Loads are kg, percentages are percent, dates are local YYYY-MM-DD. Fields without a value are omitted.';
+const ANALYSIS_NOTES = {
+  overview: 'attendancePct counts only sessions that were due. An unfinished week never counts as missed. Findings are fixed rules, not advice.',
+  weeks: 'Week days follow the order of the days list: done, short (under 70% of planned sets), missed, open (still possible this week), upcoming, none.',
+  exercises: 'changePct is the last three sessions against the first three, and marginPct is how much the lift normally varies: a change inside it is noise. start, end and best are the best set by estimated 1RM (Epley), and last is the heaviest load of the most recent session, with the reps and number of sets done at that load, not all its working sets. Adherence counts sessions of the exercise\'s own routine.',
+  muscles: 'Average working sets per finished week. planned and actual count secondary muscles as half a set, the Direct values count primary muscles only.',
+  next: 'carryOver is the heaviest load of each exercise\'s most recent session, for exercises done in the last four program weeks: reps is the median and sets the number of sets done at that load, so lighter sets are not counted. range places those reps against the planned range. Considerations are options from one block, not conclusions.',
+  recovery: 'Medians over the 28 days before the program and over its first and last windowDays. This is context and does not show that one thing caused another.',
+};
 // A bridge line and the assistant envelope both cap at 256 KB, so stored text
 // arriving through a tool has to stay well under that; longer text is pasted
 // into Corpus instead.
@@ -202,6 +216,65 @@ function proposalProgramDetail(entry, offset, limit, textOffset, textLimit) {
   const days = page(array(after.days), offset, limit);
   return { key: entry.key, targetId: entry.targetId ?? null, baseHash: entry.baseHash ?? null, before: entry.before ? programSummary(entry.before) : null, after: { title: after.title ?? '', description: textDetail(after.description, textOffset, textLimit), start_date: after.start_date ?? null, duration_weeks: after.duration_weeks ?? null, days: days.items, page: days.page } };
 }
+function clip(value, max) {
+  const source = typeof value === 'string' ? value : '';
+  return source.length > max ? `${source.slice(0, max - 1)}…` : source;
+}
+/** Drops empty values so a row costs only what it says. */
+function present(row) { return Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null && value !== undefined)); }
+function analysisSet(set) {
+  if (!set) return null;
+  return present({ date: set.date, sets: set.sets, loadKg: set.loadKg, reps: Array.isArray(set.reps) ? set.reps.slice(0, 10) : set.reps, seconds: set.seconds, e1rmKg: set.e1rmKg, range: set.range });
+}
+function analysisExercise(entry) {
+  return present({
+    templateId: entry.templateId, title: clip(entry.title, 80), muscle: entry.muscle, kind: entry.kind, planned: entry.planned,
+    verdict: entry.verdict, comparable: entry.comparable, changePct: entry.changePct, marginPct: entry.marginPct, slopePctPerWeek: entry.slopePctPerWeek,
+    exposures: entry.exposures, adherence: entry.adherence, repMin: entry.repMin, repMax: entry.repMax,
+    start: analysisSet(entry.start), end: analysisSet(entry.end), best: analysisSet(entry.best), last: analysisSet(entry.last),
+    newBest: entry.newBest, stalled: entry.stalled, sessionsSinceBest: entry.sessionsSinceBest,
+  });
+}
+function analysisWeek(week) {
+  return present({ week: week.week, startDate: week.startDate, endDate: week.endDate, state: week.state, sessions: week.sessions, planned: week.planned, sets: week.sets, setsPlanned: week.setsPlanned, minutes: week.minutes, days: array(week.days).map((day) => day.state) });
+}
+function analysisNotes(entries) { return array(entries).map((entry) => present({ code: entry.code, tone: entry.tone, title: clip(entry.title, 120), detail: clip(entry.detail, 320) })); }
+/** One page of rows, shortened until the whole answer fits the transport budget. */
+function fittedPage(head, key, rows, offset, limit) {
+  let size = limit;
+  for (;;) {
+    const selected = page(rows, offset, size);
+    const result = { ...head, [key]: selected.items, page: selected.page };
+    if (size === 1 || Buffer.byteLength(JSON.stringify(result)) <= MAX_RESULT_BYTES) return result;
+    size -= 1;
+  }
+}
+function analysisSection({ analysis, updatedAt }, section, offset, limit) {
+  const plan = analysis.plan ?? {};
+  const head = { programId: analysis.programId, title: clip(analysis.title, 160), section, status: analysis.status, basis: analysis.basis, asOf: analysis.asOf, units: ANALYSIS_UNITS, note: ANALYSIS_NOTES[section] };
+  if (section === 'weeks') {
+    const days = array(analysis.days).map((day) => present({ label: clip(day.label, 40), title: clip(day.title, 60), routineId: day.routineId, done: day.done, due: day.due, medianMinutes: day.medianMinutes }));
+    return fittedPage({ ...head, days }, 'weeks', array(analysis.weeks).map(analysisWeek), offset, limit);
+  }
+  if (section === 'exercises') return fittedPage(head, 'exercises', array(analysis.exercises).map(analysisExercise), offset, limit);
+  if (section === 'muscles') {
+    const rows = array(analysis.muscles).map(({ id, label, planned, actual, plannedDirect, actualDirect }) => present({ id, label, planned, actual, plannedDirect, actualDirect }));
+    return fittedPage(head, 'muscles', rows, offset, limit);
+  }
+  if (section === 'next') {
+    const rows = array(analysis.next?.carryOver).map((entry) => present({ ...entry, title: clip(entry.title, 80) }));
+    return fittedPage({ ...head, sessionsPerWeek: analysis.next?.sessionsPerWeek ?? null, considerations: analysisNotes(analysis.next?.considerations) }, 'carryOver', rows, offset, limit);
+  }
+  if (section === 'recovery') return { ...head, recovery: analysis.recovery ?? null };
+  const gaps = array(analysis.gaps);
+  return {
+    ...head, updatedAt, period: analysis.period, plan: { cycleWeeks: plan.cycleWeeks ?? null, sessionsPerWeek: plan.sessionsPerWeek ?? null, days: array(plan.days).length },
+    verdict: { headline: clip(analysis.verdict?.headline, 200), detail: clip(analysis.verdict?.detail, 400) },
+    totals: analysis.totals, findings: analysisNotes(analysis.findings), pace: analysis.pace ?? null,
+    gapCount: gaps.length, gaps: gaps.slice(0, 10),
+    assumptions: array(analysis.assumptions).slice(0, 8).map((entry) => clip(entry, 240)),
+  };
+}
 /** The compact library row. Never the full summary, notes, or stored text. */
 function knowledgeRow(source) {
   return {
@@ -340,8 +413,9 @@ export const ASSISTANT_TOOLS = [
   { name: 'corpus_search_exercises', description: 'Search imported exercise templates by title, muscle, or equipment.', inputSchema: { type: 'object', additionalProperties: false, required: ['query'], properties: { query: { type: 'string', minLength: 1, maxLength: 160 }, muscle: { type: 'string', maxLength: 100 }, equipment: { type: 'string', maxLength: 100 }, limit: { type: 'integer', minimum: 1, maximum: 20 }, offset: { type: 'integer', minimum: 0 } } } },
   { name: 'corpus_list_routines', description: 'List bounded routine summaries and review hashes.', inputSchema: schemas.page },
   { name: 'corpus_get_routine', description: 'Get a paged routine detail. Exercise and set pages are deliberately bounded.', inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 10 }, setOffset: { type: 'integer', minimum: 0 }, setLimit: { type: 'integer', minimum: 1, maximum: 10 } } } },
-  { name: 'corpus_list_programs', description: 'List bounded program summaries and review hashes.', inputSchema: schemas.page },
+  { name: 'corpus_list_programs', description: 'List bounded program summaries and review hashes, with a short analysis headline per program: status, attendance, and how many lifts progressed.', inputSchema: schemas.page },
   { name: 'corpus_get_program', description: 'Get a paged program detail.', inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string', minLength: 1, maxLength: 255 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 14 } } } },
+  { name: 'corpus_program_analysis', description: 'Read how one program went, running or finished, in one bounded section: overview (result, attendance, findings), weeks, exercises (progress against normal variation, adherence, loads), muscles (planned against performed sets), next (starting loads and options for the next program), or recovery. The recovery section holds sleep, resting heart rate, HRV and body weight: read it only when the user asks about sleep, recovery or body weight.', inputSchema: { type: 'object', additionalProperties: false, required: ['programId'], properties: { programId: { type: 'string', minLength: 1, maxLength: 255 }, section: { type: 'string', enum: ANALYSIS_SECTIONS }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } } } },
   { name: 'corpus_workout_summary', description: 'Return date-filtered aggregate training progress and volume, never raw workout sets.', inputSchema: { type: 'object', additionalProperties: false, required: ['weeks'], properties: { weeks: { type: 'integer', minimum: 1, maximum: 52 }, exerciseId: { type: 'string', maxLength: 255 }, routineId: { type: 'string', maxLength: 255 } } } },
   { name: 'corpus_muscle_coverage', description: 'Summarize routine or program muscle coverage from exercise metadata.', inputSchema: { type: 'object', additionalProperties: false, properties: { routineId: { type: 'string', maxLength: 255 }, programId: { type: 'string', maxLength: 255 } } } },
   { name: 'corpus_list_proposals', description: 'List bounded proposal summaries awaiting review or with a status filter.', inputSchema: { type: 'object', additionalProperties: false, properties: { status: { type: 'string', maxLength: 32 }, limit: { type: 'integer', minimum: 1, maximum: 10 }, offset: { type: 'integer', minimum: 0 } } } },
@@ -379,10 +453,24 @@ export async function callAssistantTool(service, name, args = {}) {
       only(args, ['id', 'offset', 'limit', 'setOffset', 'setLimit']); const id = text(args.id, 'id', { required: true, max: 255 }); const routine = array(state.routines).find((item) => item.id === id); if (!routine) throw new AssistantToolError('not_found', 'Routine was not found.', 404); result = compactRoutine(state, routine, integer(args.offset, 'offset', { fallback: 0 }), integer(args.limit, 'limit', { min: 1, max: 10, fallback: 10 }), integer(args.setOffset, 'setOffset', { fallback: 0 }), integer(args.setLimit, 'setLimit', { min: 1, max: 10, fallback: 10 })); break;
     }
     case 'corpus_list_programs': {
-      only(args, ['query', 'limit', 'offset']); const query = text(args.query, 'query'); const { offset, limit } = boundedPage(args, { limit: 10, maximum: 10 }); result = page(array(state.programs).filter((program) => matching(program.title, query)).map(programSummary), offset, limit); break;
+      only(args, ['query', 'limit', 'offset']); const query = text(args.query, 'query'); const { offset, limit } = boundedPage(args, { limit: 10, maximum: 10 }); result = page(array(state.programs).filter((program) => matching(program.title, query)).map(programSummary), offset, limit);
+      // The hash covers the program alone, so a new session never makes a draft stale.
+      const headlines = typeof service.getProgramAnalysisHeadlines === 'function' ? await service.getProgramAnalysisHeadlines() : new Map();
+      result.items = result.items.map((item) => ({ ...item, analysis: headlines.get(item.id) ?? null })); break;
     }
     case 'corpus_get_program': {
       only(args, ['id', 'offset', 'limit']); const id = text(args.id, 'id', { required: true, max: 255 }); const program = array(state.programs).find((item) => item.id === id); if (!program) throw new AssistantToolError('not_found', 'Program was not found.', 404); const { offset, limit } = boundedPage(args, { limit: 14, maximum: 14 }); result = { ...visibleProgram(program), baseHash: entityHash(program), ...page(array(program.days), offset, limit), days: undefined }; result.days = result.items; delete result.items; break;
+    }
+    case 'corpus_program_analysis': {
+      only(args, ['programId', 'section', 'offset', 'limit']);
+      const programId = text(args.programId, 'programId', { required: true, max: 255 }); const section = choice(args.section, 'section', ANALYSIS_SECTIONS) ?? 'overview';
+      if (UNPAGED_ANALYSIS_SECTIONS.includes(section) && (args.offset !== undefined || args.limit !== undefined)) throw new AssistantToolError('validation', 'This section does not accept pagination fields.');
+      const { offset, limit } = boundedPage(args, { limit: 10, maximum: 20 });
+      if (typeof service.getProgramAnalysis !== 'function') throw new AssistantToolError('unavailable', 'Program analysis is unavailable.', 503);
+      let found;
+      try { found = await service.getProgramAnalysis(programId); }
+      catch (error) { if (error?.code === 'not_found') throw new AssistantToolError('not_found', 'Program was not found.', 404); throw error; }
+      result = analysisSection(found, section, offset, limit); break;
     }
     case 'corpus_workout_summary': {
       only(args, ['weeks', 'exerciseId', 'routineId']); const weeks = integer(args.weeks, 'weeks', { min: 1, max: 52 }); const exerciseId = text(args.exerciseId, 'exerciseId', { max: 255 }); const routineId = text(args.routineId, 'routineId', { max: 255 }); const now = new Date(); const templatesById = templateMap(templates(state));

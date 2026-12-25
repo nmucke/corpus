@@ -6,7 +6,9 @@
 //
 // `timeSeriesChart` is the one builder whose x-axis is real time rather than an
 // index — the intra-workout heart-rate trace, where a dropout must read as a
-// hole. `zoneBar` is a single horizontal stack and returns plain HTML.
+// hole. `sessionChart` and `sparkline` place one mark per session by calendar
+// date, so a missed week shows as distance; runs that must not be compared are
+// never joined. `zoneBar` is a single horizontal stack and returns plain HTML.
 // No builder ever draws a second y-scale: peer series share one axis.
 
 import { formatDay, formatDuration, formatElapsed, formatNumber } from './format.js';
@@ -542,4 +544,135 @@ export function zoneBar({ rows = [], format = null }) {
   if (!drawn) return emptyChart(block, 'No zone minutes', 'Google Health recorded no time in a heart-rate zone.');
   block.append(track, legendRow);
   return block;
+}
+
+/* ------------------------------------------------ one mark per session, by date */
+
+const DAY_MS = 86_400_000;
+
+/** A `YYYY-MM-DD` key as a whole day number, free of timezone shifts. */
+function dayNumber(key) {
+  const [year, month, day] = String(key ?? '').split('-').map(Number);
+  return Date.UTC(year, month - 1, day) / DAY_MS;
+}
+function dayKey(number) { return new Date(number * DAY_MS).toISOString().slice(0, 10); }
+
+/** Widens a range until `divisions` equal steps all land on round numbers. */
+function roundScale({ min, max }, divisions) {
+  const base = 10 ** Math.floor(Math.log10((max - min) / divisions));
+  for (const factor of [1, 2, 2.5, 5, 10, 20, 25, 50]) {
+    const step = base * factor;
+    const low = Math.floor(min / step) * step;
+    if (low + step * divisions >= max) return { min: low, max: low + step * divisions, decimals: Number.isInteger(step) ? 0 : 1 };
+  }
+  return { min, max, decimals: 1 };
+}
+
+/**
+ * Sessions on a calendar axis. Each entry of `runs` is one comparable stretch:
+ * its points are joined, and separate runs are not, because their values cannot
+ * be compared. `band` shades a range of values under the marks, `best` names the
+ * date of the point to label. Points may carry `text` for the readout, and
+ * `muted` when they sit outside the result being shown.
+ * @param {{ runs: {date:string,value:number,text?:string,muted?:boolean}[][], from?: string|null, to?: string|null, band?: {from:number,to:number,label:string}|null, best?: string|null, label: string, seriesLabel?: string, hint?: string, format?: (value:number)=>string, compact?: boolean }} options
+ */
+export function sessionChart({
+  runs = [], from = null, to = null, band = null, best = null, label = 'Sessions', seriesLabel = '',
+  hint = 'Move across the chart to read a session', format = null, compact = false,
+}) {
+  const chart = frame({ label, count: 1, compact });
+  const points = runs.flat();
+  if (!points.length) return emptyChart(chart.wrap, 'No sessions to chart', '');
+  const days = points.map((point) => dayNumber(point.date));
+  const first = Math.min(...days, ...(from ? [dayNumber(from)] : []));
+  let last = Math.max(...days, ...(to ? [dayNumber(to)] : []));
+  if (last - first < 6) last = first + 6;
+  const { min, max, decimals } = roundScale(valueRange([...points.map((point) => point.value), band?.from, band?.to]), chart.divisions);
+  const fmt = format || ((value) => formatValue(value, 1));
+  const inset = 8;
+  const xAt = (day) => chart.left + inset + ((day - first) / (last - first)) * (chart.plotW - inset * 2);
+  const yAt = (value) => chart.top + (1 - (value - min) / (max - min)) * chart.plotH;
+
+  if (band) {
+    const box = svgEl('rect', { x: chart.left, y: yAt(band.to), width: chart.plotW, height: Math.max(1, yAt(band.from) - yAt(band.to)), class: 'chart-range' });
+    chart.svg.append(withTitle(box, `${band.label}: ${fmt(band.from)} – ${fmt(band.to)}`));
+  }
+  gridLines(chart, min, max, (value) => formatValue(value, decimals));
+
+  // Ticks fall on whole weeks from the first day, so they line up with program weeks.
+  const step = Math.max(1, Math.ceil((last - first) / 7 / (compact ? 4 : 7))) * 7;
+  for (let day = first; day <= last; day += step) {
+    const text = svgEl('text', { x: xAt(day), y: chart.height - 9, class: 'chart-axis', 'text-anchor': day === first ? 'start' : last - day < 3 ? 'end' : 'middle' });
+    text.textContent = labelDate(dayKey(day));
+    chart.svg.append(text);
+  }
+
+  const marks = [];
+  for (const run of runs) {
+    const spots = run.map((point) => ({ point, x: xAt(dayNumber(point.date)), y: yAt(point.value) }));
+    if (spots.length > 1) chart.svg.append(svgEl('polyline', { points: spots.map((spot) => `${spot.x},${spot.y}`).join(' '), class: 'chart-line' }));
+    marks.push(...spots);
+  }
+  const textFor = (point) => point.text || `${labelDate(point.date)}: ${fmt(point.value)}`;
+  for (const { point, x, y } of marks) {
+    chart.svg.append(withTitle(svgEl('circle', { cx: x, cy: y, r: compact ? 3.5 : 4, class: point.muted ? 'chart-dot chart-dot--muted' : 'chart-dot' }), textFor(point)));
+  }
+  const top = marks.find((mark) => mark.point.date === best);
+  if (top) {
+    const nearEnd = chart.width - chart.right - top.x < 24, nearStart = top.x - chart.left < 24;
+    const text = svgEl('text', { x: top.x, y: top.y - 9, class: 'chart-axis chart-callout', 'text-anchor': nearEnd ? 'end' : nearStart ? 'start' : 'middle' });
+    text.textContent = 'Best';
+    chart.svg.append(text);
+  }
+
+  const focus = svgEl('circle', { cx: 0, cy: 0, r: 5, class: 'chart-focus-dot', opacity: '0' });
+  const overlay = svgEl('rect', { x: chart.left, y: chart.top, width: chart.plotW, height: chart.plotH, class: 'chart-hover-layer' });
+  chart.svg.append(focus, overlay);
+  const readout = el('p', 'chart-readout', hint);
+  const clear = () => { focus.setAttribute('opacity', '0'); readout.textContent = hint; readout.classList.remove('is-live'); };
+  overlay.addEventListener('pointermove', (event) => {
+    const box = overlay.getBoundingClientRect();
+    if (!box.width) return;
+    const at = chart.left + ((event.clientX - box.left) / box.width) * chart.plotW;
+    const mark = marks.reduce((near, item) => (Math.abs(item.x - at) < Math.abs(near.x - at) ? item : near));
+    focus.setAttribute('cx', mark.x);
+    focus.setAttribute('cy', mark.y);
+    focus.setAttribute('opacity', '1');
+    readout.textContent = textFor(mark.point);
+    readout.classList.add('is-live');
+  });
+  overlay.addEventListener('pointerleave', clear);
+  overlay.addEventListener('pointercancel', clear);
+  chart.wrap.append(readout);
+  const entries = seriesLabel ? [['legend-dot', seriesLabel]] : [];
+  if (points.some((point) => point.muted)) entries.push(['legend-dot legend-dot--muted', 'Left out of the result']);
+  if (band) entries.push(['legend-range', band.label]);
+  if (entries.length) chart.wrap.append(legend(entries));
+  return chart.wrap;
+}
+
+const SPARK = { width: 112, height: 32, pad: 4 };
+
+/**
+ * A word-sized trend beside a figure that already states the change, so it is
+ * decorative: no axis, no text, hidden from assistive technology.
+ * @param {{ runs: {date:string,value:number}[][], from?: string|null, to?: string|null }} options
+ */
+export function sparkline({ runs = [], from = null, to = null }) {
+  const svg = svgEl('svg', { viewBox: `0 0 ${SPARK.width} ${SPARK.height}`, class: 'sparkline', 'aria-hidden': 'true' });
+  const points = runs.flat();
+  if (!points.length) return svg;
+  const days = points.map((point) => dayNumber(point.date));
+  const first = Math.min(...days, ...(from ? [dayNumber(from)] : []));
+  const last = Math.max(...days, first + 1, ...(to ? [dayNumber(to)] : []));
+  const range = valueRange(points.map((point) => point.value));
+  const x = (point) => SPARK.pad + ((dayNumber(point.date) - first) / (last - first)) * (SPARK.width - SPARK.pad * 2);
+  const y = (point) => SPARK.pad + (1 - (point.value - range.min) / (range.max - range.min)) * (SPARK.height - SPARK.pad * 2);
+  for (const run of runs) {
+    if (run.length > 1) svg.append(svgEl('polyline', { points: run.map((point) => `${x(point)},${y(point)}`).join(' '), class: 'chart-line' }));
+    else svg.append(svgEl('circle', { cx: x(run[0]), cy: y(run[0]), r: 2, class: 'chart-line-point' }));
+  }
+  const end = points.reduce((latest, point) => (point.date >= latest.date ? point : latest));
+  svg.append(svgEl('circle', { cx: x(end), cy: y(end), r: 3, class: 'chart-dot' }));
+  return svg;
 }

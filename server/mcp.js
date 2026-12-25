@@ -5,7 +5,7 @@ const PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '20
 const LATEST_PROTOCOL_VERSION = '2025-11-25';
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
-export const DEFAULT_SERVER_INSTRUCTIONS = 'Corpus training assistant. Work only through the Corpus MCP tools. Start with corpus_summary and keep queries bounded. Use corpus_workflow for the relevant detailed workflow. Never approve, decline, publish, sync, change settings, access files, execute SQL, or call Hevy. corpus_submit_proposal only saves a draft for human review. Search or write the knowledge library only when the user asks; a written summary is stored as an assistant draft.';
+export const DEFAULT_SERVER_INSTRUCTIONS = 'Corpus training assistant. Work only through the Corpus MCP tools. Start with corpus_summary and keep queries bounded. Use corpus_workflow for the relevant detailed workflow. Before drafting a program or routine, read how earlier programs went with corpus_program_analysis; read its recovery section only when the user asks about sleep, recovery or body weight. Never approve, decline, publish, sync, change settings, access files, execute SQL, or call Hevy. corpus_submit_proposal only saves a draft for human review. Search or write the knowledge library only when the user asks; a written summary is stored as an assistant draft.';
 
 const TOOL_TITLES = Object.freeze({
   corpus_summary: 'Summarize Corpus training data',
@@ -14,6 +14,7 @@ const TOOL_TITLES = Object.freeze({
   corpus_get_routine: 'Get routine details',
   corpus_list_programs: 'List programs',
   corpus_get_program: 'Get program details',
+  corpus_program_analysis: 'Analyze a program',
   corpus_workout_summary: 'Summarize workout progress',
   corpus_muscle_coverage: 'Analyze muscle coverage',
   corpus_list_proposals: 'List training proposals',

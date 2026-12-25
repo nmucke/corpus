@@ -529,11 +529,11 @@ test('the export writes supplements.md with fields, frequency, status, and recen
 
 test('a fresh database records the current schema version and an older one is migrated', async (t) => {
   const { dataDir } = await withService(t);
-  assert.equal(meta(dataDir, 'schema_version'), '9');
+  assert.equal(meta(dataDir, 'schema_version'), '10');
   setMeta(dataDir, 'schema_version', '7');
   const upgraded = await createService({ dataDir });
   t.after(() => upgraded.close());
-  assert.equal(meta(dataDir, 'schema_version'), '9');
+  assert.equal(meta(dataDir, 'schema_version'), '10');
   assert.deepEqual(upgraded.getState().supplements, []);
 });
 

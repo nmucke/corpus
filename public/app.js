@@ -14,6 +14,8 @@ import { invalidateWorkoutMetrics, renderMetricsWorkouts } from "./metrics-worko
 import { invalidateSupplementDoses, renderSupplements, renderSupplementsHistory } from "./supplements.js";
 import { invalidateKnowledge, renderKnowledge, renderKnowledgeQueue } from "./knowledge.js";
 import { workoutMetricsSection } from "./workout-metrics.js";
+import { invalidateProgramAnalysis, renderProgramAnalysis } from "./program-analysis.js";
+import { programHash } from "./program-analysis-model.js";
 import { renderPrograms as renderProgramsModule, renderProgramProgress } from "./programs.js";
 import { localDateKey, matchingPrograms, programTimeline } from "./program-timeline.js";
 import { pendingCount, renderProposals } from "./proposals.js";
@@ -146,7 +148,7 @@ function titleCase(value) { return String(value || "").replaceAll("_", " ").repl
 
 function route() {
   const value = location.hash.slice(1).split("/")[0];
-  return ["overview", "sessions", "programs", "proposals", "exercises", "metrics", "metrics-trends", "metrics-workouts", "supplements", "supplements-history", "knowledge", "knowledge-queue", "settings"].includes(value) ? value : "overview";
+  return ["overview", "sessions", "programs", "program-analysis", "proposals", "exercises", "metrics", "metrics-trends", "metrics-workouts", "supplements", "supplements-history", "knowledge", "knowledge-queue", "settings"].includes(value) ? value : "overview";
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -440,7 +442,9 @@ function programOverview() {
     const sessionsLink = node("a", "text-button", "View program sessions");
     sessionsLink.href = "#sessions";
     sessionsLink.addEventListener("click", () => { sessionProgram = program.id; sessionQuery = ""; sessionExercise = "all"; });
-    add(card, node("h3", "card-title", program.title), renderProgramProgress(context(), program, now), sessionsLink);
+    const analysisLink = node("a", "text-button", "View analysis");
+    analysisLink.href = programHash(program.id);
+    add(card, node("h3", "card-title", program.title), renderProgramProgress(context(), program, now), add(node("div", "program-links"), analysisLink, sessionsLink));
     grid.append(card);
   }
   panel.append(grid);
@@ -892,6 +896,7 @@ function render() {
   switch (current) {
     case "sessions": view = renderSessions(); break;
     case "programs": view = renderProgramsModule(context()); break;
+    case "program-analysis": view = renderProgramAnalysis(context()); break;
     case "proposals": view = renderProposals(context()); break;
     case "exercises": view = renderExercises(); break;
     case "metrics": view = renderMetricsDashboard(context()); break;
@@ -921,6 +926,8 @@ function render() {
 async function loadState() {
   const previousMode = state?.mode;
   state = await api("/api/state");
+  // Every write that can move an analysis (sync, mode, program, draft) ends here.
+  invalidateProgramAnalysis();
   if (previousMode && previousMode !== state.mode) {
     selectedExerciseId = "";
     sessionExercise = "all";

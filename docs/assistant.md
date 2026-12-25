@@ -122,6 +122,14 @@ rather than verified fact or medical advice. It never consults the library on
 its own initiative. When asked to fill in a source, it follows the
 `corpus-annotate-knowledge` workflow and writes only the fields requested.
 
+Before drafting a program or routine it reads how earlier programs went, so the
+draft can start from the frequency actually kept, the exercises that were
+skipped, the lifts that stalled, and the latest working loads. It cites those
+numbers and treats one block as weak evidence. The analysis also has a
+`recovery` section with health data; the instructions limit it to requests about
+sleep, recovery or body weight. The rules are in
+[program-analysis.md](program-analysis.md).
+
 The five scoped skills are:
 
 | Skill | Use |
@@ -169,7 +177,8 @@ before revising.
 | `corpus_summary`, `corpus_get_profile` | Compact mode, counts, profile, current-program summaries, and recent aggregate. |
 | `corpus_search_exercises` | Bounded exercise-template metadata. |
 | `corpus_list_routines`, `corpus_get_routine` | Routine summaries and paged exercises/sets with an entity hash. |
-| `corpus_list_programs`, `corpus_get_program` | Program summaries and paged days with an entity hash. |
+| `corpus_list_programs`, `corpus_get_program` | Program summaries with a one-line analysis headline, and paged days with an entity hash. |
+| `corpus_program_analysis` | One section of a program's analysis: overview, weeks, exercises, muscles, or starting points for the next program. A separate `recovery` section holds sleep, resting heart rate, HRV and body weight summaries, and is read only when the user asks about them. |
 | `corpus_workout_summary` | Date-filtered volume and strength progress aggregates, never raw workout sets. |
 | `corpus_muscle_coverage` | Coverage counts for one routine or program from template metadata. |
 | `corpus_list_proposals`, `corpus_get_proposal` | Proposal summaries, rationale chunks, or paged proposed routine/program entities with revision and feedback. |
@@ -219,6 +228,13 @@ Corpus itself does not invoke an AI model. When a user starts either native CLI,
 the compact Corpus context returned by the MCP tool can be sent to that CLI's
 provider under the user's account and provider terms. The launcher prints this
 before the session starts.
+
+Most of that context is training data. The exception is the `recovery` section of
+`corpus_program_analysis`: when the assistant reads it, summaries of the user's
+sleep, resting heart rate, heart rate variability and body weight are sent to the
+provider too. No other tool returns Google Health data, no other section includes
+it, and the assistant is told to read it only when the user asks about sleep,
+recovery or body weight. That limit is an instruction, not a permission check.
 
 The data directory contains the SQLite database, proposal records and rationale
 files, settings, exports, and the local assistant credential. Stop Corpus and
