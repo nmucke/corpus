@@ -16,13 +16,15 @@ through `mountChart`, which picks full or compact geometry from the measured con
 ## Layout
 
 - Every view: `.view` (grid, one vertical rhythm) → `heading(eyebrow, h1, description, ...actions)`.
-  Eyebrow is the sidebar group (Workout, Metrics, Supplements, Settings); h1 is the nav label; actions sit in
+  Eyebrow is the sidebar group (Workout, Metrics, Supplements, Knowledge, Settings); h1 is the nav label; actions sit in
   `.view-actions` in the order content selector → range picker → source action.
 - The router renders the demo notice under the header on every route in demo mode. Views never
   render their own demo message.
 - Content sits in `.panel` with `panelHeader`; in-page titles outside a panel use `sectionHeading`.
 - Card decks use `.card-grid` (intrinsic columns, no breakpoints) and `.card` → `.label-caps` kicker
   → `h3.card-title` → `.card-meta` → body → `.card-actions` (small buttons).
+- State grids (attendance, doses) give each state its own shape or glyph as well as a colour, name every
+  cell for screen readers, and scroll inside their own container when they outgrow the panel.
 - Modules never set outer margins or inline styles; spacing comes from the `.view` and `.panel-stack`
   gaps.
 

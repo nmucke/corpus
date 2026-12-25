@@ -1,5 +1,6 @@
 import { openRoutineBuilder } from './routine-builder.js';
 import { openMuscleCoverage } from './muscle-map.js';
+import { programHash } from './program-analysis-model.js';
 import { localDateKey, programTimeline, summarizeProgram } from './program-timeline.js';
 
 /** A compact schedule summary that can also be used by the overview view. */
@@ -72,7 +73,10 @@ export function renderPrograms(ctx) {
     const list = node('ol', 'day-list');
     for (const day of program.days) list.append(node('li', '', `${day.label} · ${routines.get(day.routineId)?.title || MISSING_ROUTINE}`));
     const actions = node('div', 'card-actions');
+    const analysis = node('a', 'button secondary sm', 'View analysis');
+    analysis.href = programHash(program.id);
     add(actions,
+      analysis,
       button('Muscle coverage', { size: 'sm', onClick: () => openMuscleCoverage(ctx, { program }) }),
       button('Edit program', { size: 'sm', onClick: () => editProgram(program) }),
       button('Delete', { variant: 'danger', size: 'sm', onClick: () => deleteProgram(program) }));
@@ -256,7 +260,7 @@ export function renderPrograms(ctx) {
 
   function deleteProgram(program) {
     const content = node('div', 'dialog-stack');
-    content.append(node('p', '', `Delete “${program.title}”? This removes the local plan. Your Hevy routines and sessions remain available.`));
+    content.append(node('p', '', `Delete “${program.title}”? This removes the local plan and its saved analysis. Your Hevy routines and sessions remain available.`));
     const error = node('p', 'form-error'); error.setAttribute('role', 'alert');
     const remove = button('Delete program', { variant: 'danger', onClick: async () => {
       error.textContent = ''; remove.disabled = true;

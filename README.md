@@ -12,14 +12,16 @@ corpus is a local-first training and health data workbench. The current release 
 
 - Hevy workout sessions, routines, and exercise templates imported through a read-only full snapshot;
 - local programs that group routines into ordered training days, with optional dated training blocks;
+- a program analysis for running and finished programs: attendance, progress per exercise, sets per muscle, and starting points for the next program;
 - a routine builder that publishes new workouts to Hevy and edits existing routines;
 - an HTML overview with session, program, routine, and exercise views;
 - workout counts, duration, weekly trends, external-load volume, muscle distribution, and exercise progress;
 - daily health metrics (activity, heart, sleep, body, and fitness) imported from Google Health, with a dashboard and trends view;
+- a knowledge library of saved videos, podcasts, articles, and papers with summaries, topics, tags, and a reading queue;
 - a separate synthetic demo mode, kg/lb preferences, local settings, and Markdown export;
 - an optional, tools-only training assistant that prepares local proposals for review.
 
-Future modules can add supplements, nutrition, and a knowledge library without changing the local-only boundary.
+Future modules can add nutrition without changing the local-only boundary.
 
 The project is for personal use and for people who clone or fork the repository. It has no hosted service, account system, telemetry, CDN assets, cloud sync, or embedded AI model.
 
@@ -81,8 +83,9 @@ This support is deliberately desktop-local. ChatGPT web/mobile and cloud Cowork
 cannot use this loopback integration. App sessions also retain any other tools
 or folders enabled in the app, so use a dedicated chat/task and disable
 unrelated tools when you want the narrowest scope. The Corpus server itself
-still exposes only its bounded training tools, and its only write operation
-saves a reviewable draft.
+still exposes only its bounded training tools, and its write operations save
+a reviewable draft or, when you ask, fill in a source in your knowledge
+library.
 
 The restricted CLI launchers remain available as an alternative:
 
@@ -138,6 +141,10 @@ Program cards show the inclusive date range, upcoming/active/completed status, c
 
 Sessions receive program labels when their Hevy routine ID matches a program day and their local start date falls within that block. Use the **Program** filter in Sessions to review a block. Reusing a routine outside the block does not associate those sessions; overlapping programs can both match a session. Changing a program's dates or routines recalculates associations, so keep completed blocks and create a new program for your next cycle if you want separate records. Program weeks begin on the chosen start date, while the main dashboard uses Monday-based weeks. Dates follow your laptop's local timezone.
 
+## See how a program went
+
+Open **Workout → Program analysis** and choose a program, running or finished. The page shows which planned sessions you did, which exercises progressed beyond their normal variation, average weekly sets per muscle against the plan, and what to carry into the next program. The training assistant reads the same analysis when it drafts one. The rules are in [docs/program-analysis.md](docs/program-analysis.md).
+
 ## Inspect planned muscle coverage
 
 In **Programs**, select **Muscle coverage** on a program or saved routine. The front and back figures highlight muscle groups from your synced Hevy exercise templates. Choose **Exercises** or **Working sets**, and include secondary muscles when you want to see their contributions alongside primary targets. Select a muscle to inspect the exercises behind its count.
@@ -168,7 +175,7 @@ The first sync fetches the last year; later syncs re-fetch the last week so late
 
 ## Local data
 
-The default data directory is `data/`, which is ignored by git. It contains `data/corpus.sqlite`, the SQLite database for structured records, proposals, and sync metadata; generated Markdown under `data/exports/`; the credential-bearing `data/settings.json` (Hevy key, Google Health client and tokens); the local assistant credential; and proposal rationale files. Current Hevy workout, routine, and exercise-template table IDs are the corresponding Hevy IDs, and a second workout source would need a deliberate namespaced-ID migration. Health metric points are already namespaced by source. A `data/knowledge/` convention may be introduced with the later knowledge module; it is not part of the current data model.
+The default data directory is `data/`, which is ignored by git. It contains `data/corpus.sqlite`, the SQLite database for structured records, proposals, and sync metadata; generated Markdown under `data/exports/`; the credential-bearing `data/settings.json` (Hevy key, Google Health client and tokens); the local assistant credential; and proposal rationale files. Current Hevy workout, routine, and exercise-template table IDs are the corresponding Hevy IDs, and a second workout source would need a deliberate namespaced-ID migration. Health metric points are already namespaced by source. Knowledge sources, their tags, and any stored full text live in the same SQLite database as the other local records.
 
 To make a backup, stop corpus and copy the entire data directory to a protected location. The copy includes the local credential and should be treated as sensitive.
 
@@ -181,4 +188,5 @@ access, or SQL. Corpus itself makes no AI-provider request. A chosen native CLI
 may send the bounded context it receives to that CLI's provider; the launcher
 states this before it starts a session.
 
-The architecture is documented in [docs/architecture.md](docs/architecture.md). It keeps workouts, health metrics, nutrition, supplements, and knowledge as separate modules so each can be added one at a time. Cloud storage can be added later only through an explicit opt-in migration with a clear data contract; it is not promised by the current local setup.
+The architecture is documented in [docs/architecture.md](docs/architecture.md),
+the knowledge library in [docs/knowledge.md](docs/knowledge.md), and program analysis in [docs/program-analysis.md](docs/program-analysis.md). It keeps workouts, health metrics, nutrition, supplements, and knowledge as separate modules so each can be added one at a time. Cloud storage can be added later only through an explicit opt-in migration with a clear data contract; it is not promised by the current local setup.

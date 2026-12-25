@@ -96,6 +96,8 @@ export function createApp(service, { assistantToken = null } = {}) {
       if (req.method === 'GET' && path === '/api/state') return json(res, 200, await service.getState());
       if (req.method === 'GET' && path === '/api/metrics') return json(res, 200, await service.getMetrics({ days: url.searchParams.has('days') ? Number(url.searchParams.get('days')) : 90 }));
       if (req.method === 'GET' && path === '/api/metrics/workouts') return json(res, 200, await service.getWorkoutMetricsOverview({ days: url.searchParams.has('days') ? Number(url.searchParams.get('days')) : 90 }));
+      const programAnalysis = path.match(/^\/api\/programs\/([^/]+)\/analysis$/);
+      if (req.method === 'GET' && programAnalysis) return json(res, 200, await service.getProgramAnalysis(decodeURIComponent(programAnalysis[1])));
       const workoutMetrics = path.match(/^\/api\/workouts\/([^/]+)\/metrics$/);
       if (req.method === 'GET' && workoutMetrics) return json(res, 200, await service.getWorkoutMetrics(decodeURIComponent(workoutMetrics[1])));
       // Fetching one workout's window takes no request body, so it is answered
@@ -114,6 +116,18 @@ export function createApp(service, { assistantToken = null } = {}) {
         const payload = await body(req);
         return json(res, 200, await service.logDose(decodeURIComponent(supplementDose[1]), payload));
       }
+      if (req.method === 'GET' && path === '/api/knowledge') return json(res, 200, await service.getKnowledge());
+      const knowledgeContent = path.match(/^\/api\/knowledge\/([^/]+)\/content$/);
+      if (req.method === 'GET' && knowledgeContent) return json(res, 200, await service.getKnowledgeContent(decodeURIComponent(knowledgeContent[1])));
+      if (req.method === 'PUT' && knowledgeContent) {
+        // A transcript is the one browser write that can be a megabyte of text.
+        const payload = await body(req, 2 * 1024 * 1024);
+        return json(res, 200, await service.saveKnowledgeContent(decodeURIComponent(knowledgeContent[1]), payload));
+      }
+      // `lookup` is a route of its own (a POST), so it is never read as a source id.
+      const knowledgeSource = path.match(/^\/api\/knowledge\/([^/]+)$/);
+      if (req.method === 'GET' && knowledgeSource && knowledgeSource[1] !== 'lookup') return json(res, 200, await service.getKnowledgeSource(decodeURIComponent(knowledgeSource[1])));
+      if (req.method === 'DELETE' && knowledgeSource) return json(res, 200, await service.deleteKnowledgeSource(decodeURIComponent(knowledgeSource[1])));
       if (req.method === 'POST') {
         const payload = await body(req);
         let result;
@@ -127,6 +141,8 @@ export function createApp(service, { assistantToken = null } = {}) {
           result = await service.setDemo(payload.enabled);
         } else if (path === '/api/programs') result = await service.saveProgram(payload);
         else if (path === '/api/supplements') result = await service.saveSupplement(payload);
+        else if (path === '/api/knowledge') result = await service.saveKnowledgeSource(payload);
+        else if (path === '/api/knowledge/lookup') result = await service.lookupKnowledgeUrl(payload);
         else if (path === '/api/routines') result = await service.createRoutine(payload);
         else if (path === '/api/export') result = await service.exportMarkdown();
         else return json(res, 404, { error: 'Not found.' });

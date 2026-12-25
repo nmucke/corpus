@@ -5,6 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { demoState } from './demo.js';
 import { fetchRoutine, fetchSnapshot, postRoutine, updateRoutine as putRoutine, ROUTINE_UNCERTAIN_MESSAGE, ROUTINE_UPDATE_UNCERTAIN_MESSAGE } from './hevy.js';
 import { programTimeline, validateProgramSchedule } from '../public/program-timeline.js';
+import { ANALYSIS_VERSION, analyzeProgram, buildPlan } from './program-analysis.js';
+import { formatLoad, formatSeconds } from '../public/format.js';
 import { METRICS, METRIC_KEYS, isMetricKey } from '../public/metrics-catalog.js';
 import { entityHash, proposalDraft, publicProposal } from './proposals.js';
 import { demoMetricSeries, demoWorkoutMetrics, demoWorkoutMetricsOverview } from './metrics-demo.js';
@@ -13,10 +15,14 @@ import { isWorkoutMetricKey } from '../public/workout-metrics-catalog.js';
 import { DOSE_UNITS } from '../public/supplements-catalog.js';
 import { workoutWindow, mergeWindows, needsFetch, summariseWorkout, overviewRow, coverageCounts, blankMetrics, parseTimeMs } from './workout-metrics.js';
 import { validateSupplement, validateDose, frequencyLabel, supplementStatus, workoutDoses, scheduledDoses } from './supplements.js';
+import { displayHost } from '../public/knowledge-catalog.js';
+import { filterSources, sortSources, tagCounts } from '../public/knowledge-filters.js';
+import { validateSource, summaryAuthor, nextReadAt, validateContent, knowledgeMarkdown } from './knowledge.js';
+import { lookupUrl } from './knowledge-lookup.js';
 
 export { entityHash } from './proposals.js';
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 10;
 const GOOGLE_SOURCE = 'google-health';
 const OAUTH_PENDING_MS = 10 * 60 * 1000;
 const METRICS_FIRST_SYNC_DAYS = 365;
@@ -26,6 +32,14 @@ const METRICS_RESYNC_DAYS = 7;
 const WORKOUT_WINDOW_BUDGET = 25;
 const PROGRAM_TITLE_MAX = 160;
 const PROGRAM_DESCRIPTION_MAX = 4000;
+// The health metrics a program analysis puts next to the training, and how far
+// before the program it needs them for a baseline.
+const ANALYSIS_METRICS = ['sleep_minutes', 'resting_hr', 'hrv_ms', 'weight_kg'];
+const ANALYSIS_BASELINE_DAYS = 28;
+// The longest range Metrics shows; demo values are generated, so an old start
+// date must not generate centuries of them.
+const DEMO_METRICS_DAYS = 730;
+const EXPORTED_LIFTS = 8;
 
 export class ServiceError extends Error {
   constructor(code, message, status = 400) {
@@ -107,7 +121,14 @@ function initialise(db) {
     CREATE TABLE IF NOT EXISTS supplements (id TEXT PRIMARY KEY, mode TEXT NOT NULL, name TEXT NOT NULL, brand TEXT NOT NULL DEFAULT '', type TEXT NOT NULL, dose_amount REAL NOT NULL, dose_unit TEXT NOT NULL, frequency_json TEXT NOT NULL, timing TEXT NOT NULL DEFAULT '', start_date TEXT NOT NULL, end_date TEXT, purchase_url TEXT, package_size REAL, ingredients TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS supplement_doses (id TEXT PRIMARY KEY, supplement_id TEXT NOT NULL REFERENCES supplements(id) ON DELETE CASCADE, taken_at TEXT NOT NULL, date TEXT NOT NULL, amount REAL NOT NULL, workout_id TEXT, slot TEXT, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS supplement_doses_workout ON supplement_doses(supplement_id, workout_id) WHERE workout_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS supplement_doses_by_date ON supplement_doses(supplement_id, date);`);
+    CREATE INDEX IF NOT EXISTS supplement_doses_by_date ON supplement_doses(supplement_id, date);
+    CREATE TABLE IF NOT EXISTS knowledge_sources (id TEXT PRIMARY KEY, mode TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT, url_key TEXT, creator TEXT NOT NULL DEFAULT '', published_on TEXT, duration_minutes INTEGER, topics_json TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', summary_by TEXT, notes TEXT NOT NULL DEFAULT '', rating INTEGER, status TEXT NOT NULL DEFAULT 'unread', read_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_sources_url ON knowledge_sources(mode, url_key) WHERE url_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS knowledge_sources_by_mode ON knowledge_sources(mode, created_at);
+    CREATE TABLE IF NOT EXISTS knowledge_source_tags (source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY (source_id, tag));
+    CREATE INDEX IF NOT EXISTS knowledge_tags_by_tag ON knowledge_source_tags(tag);
+    CREATE TABLE IF NOT EXISTS knowledge_content (source_id TEXT PRIMARY KEY REFERENCES knowledge_sources(id) ON DELETE CASCADE, text TEXT NOT NULL, origin TEXT NOT NULL, char_count INTEGER NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS program_analyses (program_id TEXT PRIMARY KEY REFERENCES programs(id) ON DELETE CASCADE, mode TEXT NOT NULL, analysis_version INTEGER NOT NULL, status TEXT NOT NULL, sessions_done INTEGER, sessions_due INTEGER, attendance_pct REAL, lifts_judged INTEGER, lifts_progressed INTEGER, plan_json TEXT NOT NULL, analysis_json TEXT NOT NULL, updated_at TEXT NOT NULL);`);
   const programColumns = new Set(db.prepare('PRAGMA table_info(programs)').all().map((column) => column.name));
   const mappingColumns = new Set(db.prepare('PRAGMA table_info(local_routine_mappings)').all().map((column) => column.name));
   // `slot` arrived inside version 8, so the version alone does not prove it is there.
@@ -389,6 +410,16 @@ function publicSupplement(row, today) {
   return { id: row.id, name: row.name, brand: row.brand, type: row.type, dose_amount: row.dose_amount, dose_unit: row.dose_unit, frequency, frequency_label: frequencyLabel(frequency), timing: row.timing, start_date: row.start_date, end_date: row.end_date, status: supplementStatus(row, today), purchase_url: row.purchase_url, package_size: row.package_size, ingredients: row.ingredients, notes: row.notes, created_at: row.created_at, updated_at: row.updated_at };
 }
 
+const KNOWLEDGE_COLUMNS = 's.id, s.kind, s.title, s.url, s.creator, s.published_on, s.duration_minutes, s.topics_json, s.summary, s.summary_by, s.notes, s.rating, s.status, s.read_at, s.created_at, s.updated_at, c.char_count AS content_chars';
+// A stored topics array that cannot be read is treated as no topics rather
+// than failing the whole library read; nothing else on the row depends on it.
+function parseTopics(value) { try { const topics = parse(value); return Array.isArray(topics) ? topics : []; } catch { return []; } }
+// Never `topics_json`, never `url_key`: the dedupe key is an implementation
+// detail of the unique index, and the browser reads `host` instead of the URL.
+function publicSource(row, tags = []) {
+  return { id: row.id, kind: row.kind, title: row.title, url: row.url, host: displayHost(row.url), creator: row.creator, published_on: row.published_on, duration_minutes: row.duration_minutes, topics: parseTopics(row.topics_json), tags, summary: row.summary, summary_by: row.summary_by, notes: row.notes, rating: row.rating, status: row.status, read_at: row.read_at, has_content: row.content_chars != null, content_chars: row.content_chars ?? 0, created_at: row.created_at, updated_at: row.updated_at };
+}
+
 function markdownValue(value) {
   if (value == null || value === '') return null;
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
@@ -397,7 +428,27 @@ function markdownFields(object, omit = []) {
   return Object.entries(object ?? {}).filter(([key, value]) => !omit.includes(key) && value != null && value !== '').map(([key, value]) => `  - ${key}: ${markdownValue(value)}`);
 }
 
-function markdownFor(state) {
+// Repeat sessions of a day are counted in `sessions` but were never due.
+const plannedSessionsDone = (totals) => (totals.sessions ?? 0) - (totals.extraSessions ?? 0);
+const VERDICT_TEXT = { progressed: 'progressed', regressed: 'went down', held: 'held', noisy: 'too variable to call' };
+/** The short version of an analysis; the full one is on the page and in the assistant tool. */
+function programAnalysisMarkdown(analysis, unit) {
+  if (!analysis) return [];
+  const { totals = {}, exercises = [], verdict = {} } = analysis;
+  const lines = [`### Analysis as of ${analysis.asOf}`, ''];
+  const result = [verdict.headline, verdict.detail].filter(Boolean).join(' ');
+  if (result) lines.push(result, '');
+  lines.push(totals.attendancePct == null ? `- Sessions: ${totals.sessions ?? 0}` : `- Sessions: ${plannedSessionsDone(totals)} of ${totals.sessionsDue} due (${totals.attendancePct}%)`);
+  lines.push(`- Exercises progressed: ${totals.lifts?.progressed ?? 0} of ${totals.liftsJudged ?? 0} judged`);
+  const best = (set, kind) => (kind === 'load' ? `${formatLoad(set?.loadKg, unit)} ${unit} × ${set?.reps}` : kind === 'time' ? formatSeconds(set?.seconds) : `${set?.reps} reps`);
+  const judged = exercises.filter((exercise) => VERDICT_TEXT[exercise.verdict]);
+  for (const exercise of judged.slice(0, EXPORTED_LIFTS)) lines.push(`  - ${exercise.title}: ${VERDICT_TEXT[exercise.verdict]}, ${exercise.changePct > 0 ? '+' : ''}${exercise.changePct}% (${best(exercise.start, exercise.kind)} to ${best(exercise.end, exercise.kind)})`);
+  if (judged.length > EXPORTED_LIFTS) lines.push(`  - ${judged.length - EXPORTED_LIFTS} more in Corpus`);
+  for (const finding of analysis.findings ?? []) lines.push(`- ${finding.title}${finding.detail ? `: ${finding.detail}` : ''}`);
+  return [...lines, ''];
+}
+
+function markdownFor(state, analyses = new Map()) {
   const demo = state.mode === 'demo' ? '> **Demo data** — this export contains deterministic sample workouts.\n\n' : '';
   const workoutLines = [ '# Workouts', '', demo ];
   for (const workout of state.workouts) {
@@ -426,7 +477,7 @@ function markdownFor(state) {
     programLines.push(`## ${program.title}`, '', program.description, '');
     programLines.push(...programScheduleMarkdown(program), '');
     for (const day of program.days) programLines.push(`- ${day.label}: ${day.routineId}`);
-    programLines.push('');
+    programLines.push('', ...programAnalysisMarkdown(analyses.get(program.id), state.settings.unit));
   }
   return { 'workouts.md': workoutLines.join('\n'), 'routines.md': routineLines.join('\n'), 'overview.md': overviewLines.join('\n'), 'programs.md': programLines.join('\n') };
 }
@@ -563,20 +614,20 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
     try { cursor = row.cursor_json ? parse(row.cursor_json) : null; } catch { /* treat an unreadable cursor as no cursor */ }
     return { id: row.id, kind: row.kind, label: row.label, lastSync: row.last_sync, syncedThrough: isDateString(cursor?.syncedThrough) ? cursor.syncedThrough : null };
   });
+  const metricSeries = (currentMode, from, to) => {
+    if (currentMode === 'demo') return demoMetricSeries(from, to);
+    const series = Object.fromEntries(METRIC_KEYS.map((key) => [key, []]));
+    const aggregate = new Map(METRICS.map((metric) => [metric.key, metric.aggregate]));
+    for (const row of db.prepare('SELECT metric, date, SUM(value) AS total, AVG(value) AS mean FROM metric_points WHERE date >= ? AND date <= ? GROUP BY metric, date ORDER BY metric, date').all(from, to)) {
+      if (!series[row.metric]) continue;
+      series[row.metric].push({ date: row.date, value: Math.round((aggregate.get(row.metric) === 'mean' ? row.mean : row.total) * 1000) / 1000 });
+    }
+    return series;
+  };
   const metrics = ({ days = 90 } = {}) => {
     const count = clampDays(days); const currentMode = mode();
     const to = localDate(); const from = addDays(to, -(count - 1));
-    let series;
-    if (currentMode === 'demo') series = demoMetricSeries(from, to);
-    else {
-      series = Object.fromEntries(METRIC_KEYS.map((key) => [key, []]));
-      const aggregate = new Map(METRICS.map((metric) => [metric.key, metric.aggregate]));
-      for (const row of db.prepare('SELECT metric, date, SUM(value) AS total, AVG(value) AS mean FROM metric_points WHERE date >= ? AND date <= ? GROUP BY metric, date ORDER BY metric, date').all(from, to)) {
-        if (!series[row.metric]) continue;
-        series[row.metric].push({ date: row.date, value: Math.round((aggregate.get(row.metric) === 'mean' ? row.mean : row.total) * 1000) / 1000 });
-      }
-    }
-    return { mode: currentMode, range: { from, to }, sources: metricSources(), series };
+    return { mode: currentMode, range: { from, to }, sources: metricSources(), series: metricSeries(currentMode, from, to) };
   };
   // --- workout metrics -------------------------------------------------------
   const parseOrNull = (value) => { try { return value ? parse(value) : null; } catch { return null; } };
@@ -772,6 +823,44 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
     return { mode: currentMode, range: { from, to }, doses: doseRows(currentMode, from, to, to) };
   };
 
+  // --- knowledge -------------------------------------------------------------
+  // Tags come from their own table, so one grouped read fills the whole list
+  // instead of a query per source.
+  const knowledgeTags = (currentMode, id = null) => {
+    const rows = id
+      ? db.prepare('SELECT source_id, tag FROM knowledge_source_tags WHERE source_id = ? ORDER BY tag').all(id)
+      : db.prepare('SELECT t.source_id, t.tag FROM knowledge_source_tags t JOIN knowledge_sources s ON s.id = t.source_id WHERE s.mode = ? ORDER BY t.tag').all(currentMode);
+    const byId = new Map();
+    for (const row of rows) {
+      if (!byId.has(row.source_id)) byId.set(row.source_id, []);
+      byId.get(row.source_id).push(row.tag);
+    }
+    return byId;
+  };
+  // Newest saved first, ties broken by id: the same order sortSources('added')
+  // gives the browser, so a paged search and the full list never disagree.
+  const knowledgeSources = (currentMode) => {
+    const tags = knowledgeTags(currentMode);
+    return db.prepare(`SELECT ${KNOWLEDGE_COLUMNS} FROM knowledge_sources s LEFT JOIN knowledge_content c ON c.source_id = s.id WHERE s.mode = ? ORDER BY s.created_at DESC, s.id`).all(currentMode)
+      .map((row) => publicSource(row, tags.get(row.id) ?? []));
+  };
+  const knowledgeSource = (id, currentMode) => {
+    const row = db.prepare(`SELECT ${KNOWLEDGE_COLUMNS} FROM knowledge_sources s LEFT JOIN knowledge_content c ON c.source_id = s.id WHERE s.id = ? AND s.mode = ?`).get(id, currentMode);
+    return row ? publicSource(row, knowledgeTags(currentMode, id).get(id) ?? []) : null;
+  };
+  const knowledgeNotFound = () => new ServiceError('not_found', 'Source was not found.', 404);
+  const requireSource = (id, currentMode) => {
+    if (!safeId(id)) throw new ServiceError('validation', 'Source id is invalid.');
+    const source = knowledgeSource(id, currentMode);
+    if (!source) throw knowledgeNotFound();
+    return source;
+  };
+  const knowledgeContent = (id, currentMode) => {
+    requireSource(id, currentMode);
+    const row = db.prepare('SELECT source_id, text, origin, char_count, updated_at FROM knowledge_content WHERE source_id = ?').get(id);
+    return row ?? { source_id: id, text: '', origin: null, char_count: 0, updated_at: null };
+  };
+
   const programs = (currentMode) => db.prepare('SELECT id, title, description, days_json, start_date, duration_weeks, created_at, updated_at FROM programs WHERE mode = ? ORDER BY created_at').all(currentMode).map(({ days_json, ...program }) => ({ ...program, days: parse(days_json) }));
   const visibleRoutines = (currentMode) => {
     const base = currentMode === 'demo' ? demoState().routines : db.prepare('SELECT raw_json FROM routines ORDER BY title, id').all().map((row) => parse(row.raw_json));
@@ -779,6 +868,83 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
     const byId = new Map(base.map((routine) => [routine.id, routine]));
     for (const row of overlays) byId.set(row.id, parse(row.raw_json));
     return [...byId.values()];
+  };
+  // --- program analysis ------------------------------------------------------
+  // A derived row per program, written only when its content changes, so
+  // `updated_at` says when the picture last moved. Its one original part is the
+  // plan snapshot of a finished program.
+  const programNotFound = () => new ServiceError('not_found', 'Program was not found.', 404);
+  const analysisInputs = (currentMode) => ({
+    workouts: modeWorkouts(currentMode),
+    routines: visibleRoutines(currentMode),
+    exerciseTemplates: currentMode === 'demo' ? demoState().exerciseTemplates : db.prepare('SELECT raw_json FROM exercise_templates ORDER BY title, id').all().map((row) => parse(row.raw_json)),
+  });
+  // An unscheduled program starts with the first session of one of its routines.
+  const analysisStart = (program, workouts, now) => {
+    if (program.start_date) return program.start_date;
+    const routineIds = new Set(program.days.map((day) => day.routineId));
+    const times = workouts.filter((workout) => routineIds.has(workout.routine_id)).map((workout) => parseTimeMs(workout.start_time)).filter((time) => time !== null && time <= now.getTime());
+    return times.length ? localDate(new Date(times.reduce((first, time) => Math.min(first, time)))) : null;
+  };
+  const analysisMetrics = (program, workouts, currentMode, now) => {
+    const start = analysisStart(program, workouts, now);
+    if (!start) return {};
+    const to = localDate(now);
+    const baseline = addDays(start, -ANALYSIS_BASELINE_DAYS); const earliest = addDays(to, -(DEMO_METRICS_DAYS - 1));
+    const series = metricSeries(currentMode, currentMode === 'demo' && baseline < earliest ? earliest : baseline, to);
+    return Object.fromEntries(ANALYSIS_METRICS.map((key) => [key, series[key]]));
+  };
+  const withoutKey = (value, key) => json({ ...value, [key]: null });
+  const analyseProgram = (program, currentMode, inputs, now) => {
+    const stored = db.prepare('SELECT analysis_version, plan_json, analysis_json, updated_at FROM program_analyses WHERE program_id = ?').get(program.id);
+    const storedPlan = parseOrNull(stored?.plan_json);
+    let currentPlan = buildPlan(program, inputs.routines, inputs.exerciseTemplates, now);
+    const samePlan = storedPlan?.key === currentPlan.key;
+    // A routine deleted from Hevy mid-program keeps the day it was last seen with.
+    if (samePlan) currentPlan = buildPlan(program, inputs.routines, inputs.exerciseTemplates, now, storedPlan);
+    // A finished program keeps the plan it was trained on while its days and
+    // dates are the same. An unchanged plan keeps its capture time either way.
+    const keepPlan = samePlan && (programTimeline(program, now).status === 'completed' || withoutKey(storedPlan, 'capturedAt') === withoutKey(currentPlan, 'capturedAt'));
+    const plan = keepPlan ? storedPlan : currentPlan;
+    const analysis = analyzeProgram({ program, plan, workouts: inputs.workouts, exerciseTemplates: inputs.exerciseTemplates, dailyMetrics: analysisMetrics(program, inputs.workouts, currentMode, now), now });
+    // The date of the reading is not a change in what it says.
+    if (keepPlan && stored.analysis_version === ANALYSIS_VERSION && withoutKey(parseOrNull(stored.analysis_json), 'asOf') === withoutKey(analysis, 'asOf')) return { analysis, updatedAt: stored.updated_at };
+    const updatedAt = now.toISOString(); const totals = analysis.totals ?? {};
+    // Only a cache: a locked database must not hide an analysis that is ready.
+    try {
+      db.prepare('INSERT INTO program_analyses(program_id, mode, analysis_version, status, sessions_done, sessions_due, attendance_pct, lifts_judged, lifts_progressed, plan_json, analysis_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(program_id) DO UPDATE SET mode=excluded.mode, analysis_version=excluded.analysis_version, status=excluded.status, sessions_done=excluded.sessions_done, sessions_due=excluded.sessions_due, attendance_pct=excluded.attendance_pct, lifts_judged=excluded.lifts_judged, lifts_progressed=excluded.lifts_progressed, plan_json=excluded.plan_json, analysis_json=excluded.analysis_json, updated_at=excluded.updated_at')
+        .run(program.id, currentMode, ANALYSIS_VERSION, analysis.status, plannedSessionsDone(totals), totals.sessionsDue ?? null, totals.attendancePct ?? null, totals.liftsJudged ?? null, totals.lifts?.progressed ?? null, json(plan), json(analysis), updatedAt);
+    } catch { /* stored by a later read */ }
+    return { analysis, updatedAt };
+  };
+  // Best effort: the analysis can always be rebuilt on the next read, so it must
+  // never undo or fail the sync, save or publication that triggered it. One
+  // program that cannot be analysed does not stop the others.
+  const refreshProgramAnalyses = () => {
+    const results = new Map();
+    try {
+      const currentMode = mode(); const list = programs(currentMode); const now = new Date();
+      const inputs = list.length ? analysisInputs(currentMode) : null;
+      for (const program of list) {
+        try { results.set(program.id, analyseProgram(program, currentMode, inputs, now).analysis); } catch { /* rebuilt on the next read */ }
+      }
+    } catch { /* rebuilt on the next read */ }
+    return results;
+  };
+  const programAnalysis = (id) => {
+    if (!safeId(id)) throw new ServiceError('validation', 'Program id is invalid.');
+    const currentMode = mode();
+    const program = programs(currentMode).find((item) => item.id === id);
+    if (!program) throw programNotFound();
+    return analyseProgram(program, currentMode, analysisInputs(currentMode), new Date());
+  };
+  // Fresh headlines, over the stored columns: a program that cannot be analysed
+  // still shows the last one that was computed.
+  const programAnalysisHeadlines = () => {
+    const fresh = [...refreshProgramAnalyses()].map(([id, { status, totals = {} }]) => [id, { status, attendancePct: totals.attendancePct ?? null, liftsJudged: totals.liftsJudged ?? null, liftsProgressed: totals.lifts?.progressed ?? null }]);
+    const stored = db.prepare('SELECT program_id, status, attendance_pct, lifts_judged, lifts_progressed FROM program_analyses WHERE mode = ?').all(mode())
+      .map((row) => [row.program_id, { status: row.status, attendancePct: row.attendance_pct, liftsJudged: row.lifts_judged, liftsProgressed: row.lifts_progressed }]);
+    return new Map([...stored, ...fresh]);
   };
   const trainingProfile = (currentMode) => {
     const row = db.prepare('SELECT goals, equipment, constraints, schedule, updated_at FROM training_profiles WHERE mode = ?').get(currentMode);
@@ -819,6 +985,8 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
       return publicSettings();
     },
     getMetrics: metrics,
+    getProgramAnalysis: programAnalysis,
+    getProgramAnalysisHeadlines: programAnalysisHeadlines,
     getWorkoutMetrics: workoutMetrics,
     getWorkoutMetricsOverview: workoutMetricsOverview,
     async syncWorkoutMetrics(options = {}) {
@@ -895,6 +1063,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
           try { db.exec('ROLLBACK'); } catch { /* no transaction to roll back */ }
           throw error;
         }
+        refreshProgramAnalyses();
         // Workout windows are best effort: the daily series must not fail
         // because Google had nothing for one workout.
         let workoutWarnings = [];
@@ -922,6 +1091,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
           try { db.exec('ROLLBACK'); } catch { /* no transaction to roll back */ }
           throw error;
         }
+        refreshProgramAnalyses();
         return state();
       });
       try { return await syncPromise; } finally { syncPromise = null; }
@@ -1027,6 +1197,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
           db.prepare('UPDATE proposal_history SET status=?, feedback=?, result_json=?, updated_at=? WHERE proposal_id=? AND revision=?').run(status, feedback, result ? json(result) : null, now, id, proposal.revision);
           db.exec('COMMIT');
         } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+        if (status === 'accepted') refreshProgramAnalyses();
         return publicProposal(db.prepare('SELECT * FROM proposals WHERE id = ?').get(id));
       });
     },
@@ -1148,6 +1319,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
           db.exec('BEGIN IMMEDIATE');
           cacheRoutine(db, routine);
           db.exec('COMMIT');
+          refreshProgramAnalyses();
           return { routine };
         } catch {
           try { db.exec('ROLLBACK'); } catch { /* cache transaction never opened */ }
@@ -1205,6 +1377,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
           }
         }
         db.prepare('DELETE FROM local_routines WHERE id = ?').run(id);
+        refreshProgramAnalyses();
       });
       return published;
     },
@@ -1236,6 +1409,7 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
         : programSchedule(existing?.start_date ?? null, existing?.duration_weeks ?? null);
       const id = existing?.id ?? randomUUID(); const now = isoNow(); const created = existing?.created_at ?? now;
       db.prepare('INSERT INTO programs(id, mode, title, description, days_json, start_date, duration_weeks, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, days_json=excluded.days_json, start_date=excluded.start_date, duration_weeks=excluded.duration_weeks, updated_at=excluded.updated_at').run(id, currentMode, title, description, json(days), schedule.start_date, schedule.duration_weeks, created, now);
+      refreshProgramAnalyses();
       return { id, title, description, days, ...schedule, created_at: created, updated_at: now };
     },
     async deleteProgram(id) {
@@ -1321,10 +1495,94 @@ export async function createService({ dataDir, fetchImpl = globalThis.fetch } = 
         return { id, deleted: true };
       });
     },
+    getKnowledge() {
+      const currentMode = mode();
+      const sources = knowledgeSources(currentMode);
+      return { mode: currentMode, sources, tags: tagCounts(sources) };
+    },
+    getKnowledgeSource(id) { return requireSource(id, mode()); },
+    // The one definition of search: the browser's own filter and sort helpers,
+    // then a page, so the Library, this endpoint and the assistant tool agree.
+    searchKnowledge({ query = '', topic = '', tag = '', kind = '', status = '', limit = 10, offset = 0 } = {}) {
+      const size = Number.isFinite(Number(limit)) ? Math.min(50, Math.max(1, Math.trunc(Number(limit)))) : 10;
+      const start = Number.isFinite(Number(offset)) ? Math.max(0, Math.trunc(Number(offset))) : 0;
+      const matches = sortSources(filterSources(knowledgeSources(mode()), { query, topic, tag, kind, status }), 'added');
+      const items = matches.slice(start, start + size);
+      return { items, page: { offset: start, limit: size, total: matches.length, nextOffset: start + items.length < matches.length ? start + items.length : null } };
+    },
+    async saveKnowledgeSource(body = {}, { author = 'user' } = {}) {
+      return serialiseWrite(async () => {
+        const currentMode = mode();
+        const wantsUpdate = body && Object.hasOwn(body, 'id') && body.id != null && body.id !== '';
+        const existing = wantsUpdate ? knowledgeSource(safeId(body.id) ? body.id : '', currentMode) : null;
+        if (wantsUpdate && !existing) throw knowledgeNotFound();
+        const clean = validateSource(body, { existing, today: localDate(), fail });
+        const id = existing?.id ?? randomUUID();
+        // Checked before anything is written so the browser sees the other
+        // source's title instead of a bare unique-index failure.
+        if (clean.url_key) {
+          const conflict = db.prepare('SELECT title FROM knowledge_sources WHERE mode = ? AND url_key = ? AND id <> ?').get(currentMode, clean.url_key, id);
+          if (conflict) throw new ServiceError('duplicate_url', `This link is already in your library as "${conflict.title}".`, 409);
+        }
+        const now = isoNow();
+        const created = existing?.created_at ?? now;
+        const summary_by = summaryAuthor(clean.summary, existing, author);
+        const read_at = nextReadAt(clean.status, existing, now);
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          db.prepare('INSERT INTO knowledge_sources(id, mode, kind, title, url, url_key, creator, published_on, duration_minutes, topics_json, summary, summary_by, notes, rating, status, read_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, url=excluded.url, url_key=excluded.url_key, creator=excluded.creator, published_on=excluded.published_on, duration_minutes=excluded.duration_minutes, topics_json=excluded.topics_json, summary=excluded.summary, summary_by=excluded.summary_by, notes=excluded.notes, rating=excluded.rating, status=excluded.status, read_at=excluded.read_at, updated_at=excluded.updated_at')
+            .run(id, currentMode, clean.kind, clean.title, clean.url, clean.url_key, clean.creator, clean.published_on, clean.duration_minutes, json(clean.topics), clean.summary, summary_by, clean.notes, clean.rating, clean.status, read_at, created, now);
+          // Tags are replaced wholesale: the body carries the complete set the
+          // user sees in the editor, so a removed tag has to leave the table.
+          db.prepare('DELETE FROM knowledge_source_tags WHERE source_id = ?').run(id);
+          const addTag = db.prepare('INSERT INTO knowledge_source_tags(source_id, tag) VALUES (?, ?)');
+          for (const tag of clean.tags) addTag.run(id, tag);
+          db.exec('COMMIT');
+        } catch (error) {
+          try { db.exec('ROLLBACK'); } catch { /* no transaction to roll back */ }
+          throw error;
+        }
+        return knowledgeSource(id, currentMode);
+      });
+    },
+    async deleteKnowledgeSource(id) {
+      return serialiseWrite(async () => {
+        if (!safeId(id)) throw new ServiceError('validation', 'Source id is invalid.');
+        const result = db.prepare('DELETE FROM knowledge_sources WHERE id = ? AND mode = ?').run(id, mode());
+        if (!result.changes) throw knowledgeNotFound();
+        return { id, deleted: true };
+      });
+    },
+    getKnowledgeContent(id) { return knowledgeContent(id, mode()); },
+    async saveKnowledgeContent(id, body = {}) {
+      return serialiseWrite(async () => {
+        const currentMode = mode();
+        requireSource(id, currentMode);
+        const clean = validateContent(body, { fail });
+        // Empty text is a removal, not a row of nothing: `has_content` then
+        // reads false again and the source list loses its character count.
+        if (!clean.text) db.prepare('DELETE FROM knowledge_content WHERE source_id = ?').run(id);
+        else {
+          db.prepare('INSERT INTO knowledge_content(source_id, text, origin, char_count, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET text=excluded.text, origin=excluded.origin, char_count=excluded.char_count, updated_at=excluded.updated_at')
+            .run(id, clean.text, clean.origin, clean.text.length, isoNow());
+        }
+        return knowledgeContent(id, currentMode);
+      });
+    },
+    // A read that stores nothing, so demo mode may use it too.
+    async lookupKnowledgeUrl({ url } = {}) {
+      if (typeof url !== 'string' || !url.trim()) throw new ServiceError('validation', 'Link is required.');
+      if (url.trim().length > 2048) throw new ServiceError('validation', 'Link is too long.');
+      try {
+        return await lookupUrl(url, { fetchImpl });
+      } catch (error) {
+        throw error?.code === 'validation' ? new ServiceError('validation', error.message) : error;
+      }
+    },
     async exportMarkdown() {
       const exportDir = path.join(dataDir, 'exports');
       await mkdir(exportDir, { recursive: true });
-      const contents = { ...markdownFor(state()), 'metrics.md': metricsMarkdown(metrics({ days: 90 })), 'supplements.md': supplementsMarkdown(supplementDoses({ days: 30 }), supplements(mode())) }; const files = [];
+      const contents = { ...markdownFor(state(), refreshProgramAnalyses()), 'metrics.md': metricsMarkdown(metrics({ days: 90 })), 'supplements.md': supplementsMarkdown(supplementDoses({ days: 30 }), supplements(mode())), 'knowledge.md': knowledgeMarkdown({ mode: mode(), sources: knowledgeSources(mode()) }) }; const files = [];
       for (const [name, contentsForFile] of Object.entries(contents)) {
         const target = path.join(exportDir, name); const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
         await writeFile(temp, `${contentsForFile}\n`, 'utf8'); await rename(temp, target); files.push(`exports/${name}`);

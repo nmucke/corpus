@@ -38,7 +38,7 @@ It does two local-only things:
 The app bridge is `server/mcp-local.js`. It obtains the existing bearer
 credential from the selected local data directory and loads the training role
 from `assistant/AGENTS.md`; the token is not written into the plugin or printed.
-The Claude plugin also contains the four scoped workflows. ChatGPT receives the
+The Claude plugin also contains the five scoped workflows. ChatGPT receives the
 same top-level behavior through MCP server instructions and can retrieve a
 workflow with `corpus_workflow`.
 
@@ -114,9 +114,23 @@ The shared `assistant/AGENTS.md` requires the assistant to begin with a short
 data summary, make bounded queries, state rationale, assumptions, metadata, and
 evidence, and ask when a material goal or constraint is missing. It must not
 invent medical facts or prescriptions. It can submit or revise a proposal, then
-returns its proposal id and revision for human review.
+returns its proposal id and revision for human review. It searches the user's
+knowledge library only when asked to, for example when the user wants to know
+what their saved sources say or names a source; it then cites the source by
+title in its rationale and treats the library as the user's saved reading
+rather than verified fact or medical advice. It never consults the library on
+its own initiative. When asked to fill in a source, it follows the
+`corpus-annotate-knowledge` workflow and writes only the fields requested.
 
-The four scoped skills are:
+Before drafting a program or routine it reads how earlier programs went, so the
+draft can start from the frequency actually kept, the exercises that were
+skipped, the lifts that stalled, and the latest working loads. It cites those
+numbers and treats one block as weak evidence. The analysis also has a
+`recovery` section with health data; the instructions limit it to requests about
+sleep, recovery or body weight. The rules are in
+[program-analysis.md](program-analysis.md).
+
+The five scoped skills are:
 
 | Skill | Use |
 | --- | --- |
@@ -124,6 +138,7 @@ The four scoped skills are:
 | `corpus-design-routine` | Draft a reviewable new or changed routine. |
 | `corpus-design-program` | Draft a reviewable multi-day program. |
 | `corpus-revise-proposal` | Revise a proposal after feedback, using its next revision. |
+| `corpus-annotate-knowledge` | On request, fill in a saved knowledge source: summary, tags, topics, metadata, or save a new one. |
 
 If a native client did not load the copied skill instructions, it can request
 one of those exact workflows with `corpus_workflow`. This is a fixed enum of
@@ -162,15 +177,24 @@ before revising.
 | `corpus_summary`, `corpus_get_profile` | Compact mode, counts, profile, current-program summaries, and recent aggregate. |
 | `corpus_search_exercises` | Bounded exercise-template metadata. |
 | `corpus_list_routines`, `corpus_get_routine` | Routine summaries and paged exercises/sets with an entity hash. |
-| `corpus_list_programs`, `corpus_get_program` | Program summaries and paged days with an entity hash. |
+| `corpus_list_programs`, `corpus_get_program` | Program summaries with a one-line analysis headline, and paged days with an entity hash. |
+| `corpus_program_analysis` | One section of a program's analysis: overview, weeks, exercises, muscles, or starting points for the next program. A separate `recovery` section holds sleep, resting heart rate, HRV and body weight summaries, and is read only when the user asks about them. |
 | `corpus_workout_summary` | Date-filtered volume and strength progress aggregates, never raw workout sets. |
 | `corpus_muscle_coverage` | Coverage counts for one routine or program from template metadata. |
 | `corpus_list_proposals`, `corpus_get_proposal` | Proposal summaries, rationale chunks, or paged proposed routine/program entities with revision and feedback. |
 | `corpus_submit_proposal` | Save a draft or requested revision only. |
+| `corpus_search_knowledge`, `corpus_get_knowledge_source` | Bounded search of the saved knowledge library and one source with a paged summary, notes, or stored text. |
+| `corpus_add_knowledge_source`, `corpus_annotate_knowledge_source`, `corpus_save_knowledge_content` | On request: save a new source, fill in a source's summary (stored as an assistant draft), tags, topics or metadata, or store its full text. Never the user's notes, rating or status. |
 | `corpus_workflow` | Return one fixed training skill when the native instruction loader is unavailable. |
 
 There are no tools for approvals, declines, publishing, settings, sync, Hevy
-calls, code edits, direct SQL, or arbitrary reads. The response context omits
+calls, code edits, direct SQL, or arbitrary reads. The knowledge write tools
+change the library directly, without a review step, so the instructions limit
+them to what the user asked for: the assistant may write a source's summary,
+tags, topics, metadata and full text, and a summary it writes is labelled an
+assistant draft in Corpus until the user edits it. A summary the user wrote is
+replaced only with an explicit `overwriteSummary` flag. Notes, rating and
+status are refused by the server. The response context omits
 the Hevy API key, local assistant credential, private settings, and raw
 workout archive.
 
@@ -204,6 +228,13 @@ Corpus itself does not invoke an AI model. When a user starts either native CLI,
 the compact Corpus context returned by the MCP tool can be sent to that CLI's
 provider under the user's account and provider terms. The launcher prints this
 before the session starts.
+
+Most of that context is training data. The exception is the `recovery` section of
+`corpus_program_analysis`: when the assistant reads it, summaries of the user's
+sleep, resting heart rate, heart rate variability and body weight are sent to the
+provider too. No other tool returns Google Health data, no other section includes
+it, and the assistant is told to read it only when the user asks about sleep,
+recovery or body weight. That limit is an instruction, not a permission check.
 
 The data directory contains the SQLite database, proposal records and rationale
 files, settings, exports, and the local assistant credential. Stop Corpus and

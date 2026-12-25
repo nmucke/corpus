@@ -5,7 +5,7 @@ const PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '20
 const LATEST_PROTOCOL_VERSION = '2025-11-25';
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
-export const DEFAULT_SERVER_INSTRUCTIONS = 'Corpus training assistant. Work only through the Corpus MCP tools. Start with corpus_summary and keep queries bounded. Use corpus_workflow for the relevant detailed workflow. Never approve, decline, publish, sync, change settings, access files, execute SQL, or call Hevy. corpus_submit_proposal only saves a draft for human review.';
+export const DEFAULT_SERVER_INSTRUCTIONS = 'Corpus training assistant. Work only through the Corpus MCP tools. Start with corpus_summary and keep queries bounded. Use corpus_workflow for the relevant detailed workflow. Before drafting a program or routine, read how earlier programs went with corpus_program_analysis; read its recovery section only when the user asks about sleep, recovery or body weight. Never approve, decline, publish, sync, change settings, access files, execute SQL, or call Hevy. corpus_submit_proposal only saves a draft for human review. Search or write the knowledge library only when the user asks; a written summary is stored as an assistant draft.';
 
 const TOOL_TITLES = Object.freeze({
   corpus_summary: 'Summarize Corpus training data',
@@ -14,22 +14,33 @@ const TOOL_TITLES = Object.freeze({
   corpus_get_routine: 'Get routine details',
   corpus_list_programs: 'List programs',
   corpus_get_program: 'Get program details',
+  corpus_program_analysis: 'Analyze a program',
   corpus_workout_summary: 'Summarize workout progress',
   corpus_muscle_coverage: 'Analyze muscle coverage',
   corpus_list_proposals: 'List training proposals',
   corpus_get_proposal: 'Get proposal details',
   corpus_submit_proposal: 'Save a draft proposal',
   corpus_get_profile: 'Get training profile',
+  corpus_search_knowledge: 'Search the knowledge library',
+  corpus_get_knowledge_source: 'Get a knowledge source',
+  corpus_add_knowledge_source: 'Save a knowledge source',
+  corpus_annotate_knowledge_source: 'Fill in a knowledge source',
+  corpus_save_knowledge_content: 'Store a source\'s full text',
   corpus_workflow: 'Load a Corpus workflow',
 });
+
+// Every tool that changes local data. A proposal and a new source are new
+// records each call; annotating or storing text again yields the same row.
+const WRITE_TOOLS = new Set(['corpus_submit_proposal', 'corpus_add_knowledge_source', 'corpus_annotate_knowledge_source', 'corpus_save_knowledge_content']);
+const CREATING_TOOLS = new Set(['corpus_submit_proposal', 'corpus_add_knowledge_source']);
 
 export const MCP_TOOLS = Object.freeze(ASSISTANT_TOOLS.map((tool) => Object.freeze({
   ...tool,
   title: TOOL_TITLES[tool.name],
   annotations: Object.freeze({
-    readOnlyHint: tool.name !== 'corpus_submit_proposal',
+    readOnlyHint: !WRITE_TOOLS.has(tool.name),
     destructiveHint: false,
-    idempotentHint: tool.name !== 'corpus_submit_proposal',
+    idempotentHint: !CREATING_TOOLS.has(tool.name),
     openWorldHint: false,
   }),
 })));
